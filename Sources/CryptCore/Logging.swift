@@ -92,6 +92,8 @@ private let rolledLogStamp: DateFormatter = {
 /// records, and `echoToStandardOutput` mirrors them to the terminal so an
 /// administrator running checkin by hand still sees the output.
 public enum ManagedLog {
+  @TaskLocal public static var output: (@Sendable (String) -> Void)?
+
   private static let state = ManagedLogState()
 
   public static var minimumLevel: CryptLogLevel {
@@ -117,7 +119,11 @@ public enum ManagedLog {
   public static func write(_ level: CryptLogLevel, category: String, _ text: String) {
     guard level >= minimumLevel else { return }
     if echoToStandardOutput {
-      FileHandle.standardOutput.write(Data(text.utf8) + Data("\n".utf8))
+      if let output {
+        output(text)
+      } else {
+        FileHandle.standardOutput.write(Data(text.utf8) + Data("\n".utf8))
+      }
     }
     let block = managedLogRecords(text, level: level.label, category: category,
                                   stamp: managedLogStamp.string(from: Date()))

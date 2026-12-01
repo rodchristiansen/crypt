@@ -10,10 +10,9 @@ import ArgumentParser
 import CryptCore
 import Foundation
 
-@main
-enum Entry {
-  static func main() async {
-    await Checkin.main(LegacyArguments.translate(Array(CommandLine.arguments.dropFirst())))
+public enum CheckinCLI {
+  public static func run(arguments: [String]) async {
+    await Checkin.main(LegacyArguments.translate(arguments))
   }
 }
 
@@ -38,7 +37,7 @@ struct Checkin: AsyncParsableCommand {
     commandName: "checkin",
     abstract: "Escrow this machine's FileVault recovery key to a Crypt server.",
     version: cryptVersion,
-    subcommands: [Escrow.self, Rotate.self, Verify.self, Config.self, AuthMechsCommand.self],
+    subcommands: [Escrow.self, Rotate.self, Verify.self, Config.self, AuthMechsCommand.self, KeychainAccessCommand.self],
     defaultSubcommand: Escrow.self
   )
 }
@@ -74,8 +73,9 @@ extension String {
   var nilIfEmpty: String? { isEmpty ? nil : self }
 }
 
-/// Ends the process with the code the error carries, after recording it.
-func fail(_ error: Error) -> Never {
+/// Records the failure and returns the exit status used at the CLI boundary.
+func reportedFailure(_ error: Error) -> ExitCode {
+  if error is CancellationError { return ExitCode(128 + SIGTERM) }
   let code: CryptExitCode
   if let cryptError = error as? CryptError {
     code = cryptError.code
@@ -85,12 +85,22 @@ func fail(_ error: Error) -> Never {
     code = .generalError
   }
   cryptLog(.error, escrowLog, "\(error)")
-  Checkin.exit(withError: ExitCode(code.rawValue))
+  return ExitCode(code.rawValue)
 }
 
 /// Refuses to continue when not running as root, which every command here needs.
-func requireRoot() {
+func requireRoot() throws {
   guard geteuid() != 0 else { return }
-  FileHandle.standardError.write(Data("checkin must be run as root\n".utf8))
-  Checkin.exit(withError: ExitCode(CryptExitCode.notRoot.rawValue))
+  emitCheckinOutput("checkin must be run as root", error: true)
+  throw ExitCode(CryptExitCode.notRoot.rawValue)
+}
+
+func emitCheckinOutput(_ text: String, error: Bool = false) {
+  if let output = ManagedLog.output {
+    output(text)
+  } else if error {
+    FileHandle.standardError.write(Data((text + "\n").utf8))
+  } else {
+    print(text)
+  }
 }

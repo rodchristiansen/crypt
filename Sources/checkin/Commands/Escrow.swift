@@ -16,7 +16,7 @@ struct Escrow: AsyncParsableCommand {
   var force = false
 
   func run() async throws {
-    requireRoot()
+    try requireRoot()
     logging.configureLogging()
     do {
       if force {
@@ -27,7 +27,7 @@ struct Escrow: AsyncParsableCommand {
         cryptLog(.debug, escrowLog, "Nothing to escrow on this run")
       }
     } catch {
-      fail(error)
+      throw reportedFailure(error)
     }
   }
 }

@@ -16,7 +16,7 @@ struct Rotate: AsyncParsableCommand {
   var force = false
 
   func run() async throws {
-    requireRoot()
+    try requireRoot()
     logging.configureLogging()
 
     let useKeychain = prefBool(.StoreRecoveryKeyInKeychain)
@@ -34,6 +34,7 @@ struct Rotate: AsyncParsableCommand {
           return
         }
       }
+      try Task.checkCancellation()
       try escrow.removeKey(useKeychain: useKeychain, outputPath: outputPath)
       // The plugin only generates a key when it finds none, so clearing the
       // marker lets it make one at the next login.
@@ -41,7 +42,7 @@ struct Rotate: AsyncParsableCommand {
       _ = setPref(key: .LastEscrow, value: Date(timeIntervalSince1970: 0))
       cryptLog(.info, escrowLog, "Removed the recovery key; a new one will be generated at the next login")
     } catch {
-      fail(error)
+      throw reportedFailure(error)
     }
   }
 }

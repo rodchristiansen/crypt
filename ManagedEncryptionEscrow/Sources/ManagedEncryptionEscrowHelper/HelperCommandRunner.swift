@@ -10,14 +10,13 @@
 import Foundation
 import Security
 import ManagedEncryptionEscrowXPC
+import CryptCheckin
 
 final class HelperCommandRunner: NSObject, HelperXPCProtocol, @unchecked Sendable {
-    // Safety invariant: `process` is only mutated on the XPC dispatch queue
-    // which serializes all incoming calls. The connection holds a strong
-    // reference to this object; invalidationHandler calls cancelRunningProcess
-    // on the same queue.
     private let connection: NSXPCConnection
+    private let runLock = NSLock()
     private var process: Process?
+    private var managedRun: Task<Void, Never>?
 
     private static var domain: CFString { EscrowConstants.preferenceDomain as CFString }
 
@@ -62,15 +61,63 @@ final class HelperCommandRunner: NSObject, HelperXPCProtocol, @unchecked Sendabl
             clientProxy?.runDidComplete(success: false, exitCode: -1)
             return
         }
-        guard process == nil else {
-            clientProxy?.didEncounterError("A run is already in progress.")
-            return
-        }
         if runMode.requiresAdmin && !Self.isAdminAuthorized(authorization) {
             clientProxy?.didEncounterError("\(runMode.title) needs an administrator.")
             clientProxy?.runDidComplete(success: false, exitCode: -1)
             return
         }
+        runLock.withLock {
+            guard process == nil, managedRun == nil else {
+                clientProxy?.didEncounterError("A run is already in progress.")
+                return
+            }
+            if runMode == .checkAuthMechs || Self.hasBundledSchedule {
+                runBundled(runMode)
+            } else {
+                runLegacy(runMode, clientProxy: clientProxy)
+            }
+        }
+    }
+
+    private static var hasBundledSchedule: Bool {
+        let path = "/Library/LaunchDaemons/com.grahamgilbert.crypt.plist"
+        guard untrustedPathProblem(path) == nil,
+              let data = FileManager.default.contents(atPath: path) else { return false }
+        return usesBundledSchedule(data)
+    }
+
+    static func usesBundledSchedule(_ data: Data) -> Bool {
+        guard let job = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+              let arguments = job["ProgramArguments"] as? [String] else { return false }
+        return arguments == ["/Applications/Utilities/Managed Encryption Escrow.app/Contents/MacOS/managedencryptionescrow", "--cli"]
+    }
+
+    private func runBundled(_ mode: RunMode) {
+        let engineMode: ManualCheckinMode
+        switch mode {
+        case .verify: engineMode = .verify
+        case .escrow: engineMode = .escrow
+        case .checkAuthMechs: engineMode = .checkAuthMechs
+        case .rotate: engineMode = .rotate
+        }
+
+        managedRun = Task { [weak self] in
+            let status = await CheckinCLI.runManual(engineMode) { [weak self] text in
+                let proxy = self?.connection.remoteObjectProxy as? HelperXPCClientProtocol
+                for line in TerminalOutput.lines(text) {
+                    proxy?.didReceiveOutput(RecoveryKeyRedactor.redact(line))
+                }
+            }
+            guard let self else { return }
+            runLock.withLock {
+                managedRun = nil
+                let proxy = connection.remoteObjectProxy as? HelperXPCClientProtocol
+                proxy?.runDidComplete(success: status == EXIT_SUCCESS, exitCode: status)
+            }
+        }
+    }
+
+    private func runLegacy(_ runMode: RunMode, clientProxy: HelperXPCClientProtocol?) {
         let executable = EscrowConstants.checkinExecutablePath
         if let problem = Self.untrustedPathProblem(executable) {
             clientProxy?.didEncounterError("Refusing to run checkin: \(problem)")
@@ -135,9 +182,12 @@ final class HelperCommandRunner: NSObject, HelperXPCProtocol, @unchecked Sendabl
 
         task.terminationHandler = { [weak self] proc in
             drained.notify(queue: .global()) {
-                let exitCode = proc.terminationStatus
-                clientProxy?.runDidComplete(success: exitCode == 0, exitCode: exitCode)
-                self?.process = nil
+                guard let self else { return }
+                self.runLock.withLock {
+                    self.process = nil
+                    let exitCode = proc.terminationStatus
+                    clientProxy?.runDidComplete(success: exitCode == 0, exitCode: exitCode)
+                }
             }
         }
 
@@ -147,7 +197,6 @@ final class HelperCommandRunner: NSObject, HelperXPCProtocol, @unchecked Sendabl
             try? secondaryHandle.close()
         } catch {
             try? secondaryHandle.close()
-            close(primary)
             clientProxy?.didEncounterError("Failed to launch checkin: \(error.localizedDescription)")
             clientProxy?.runDidComplete(success: false, exitCode: -1)
             process = nil
@@ -155,12 +204,14 @@ final class HelperCommandRunner: NSObject, HelperXPCProtocol, @unchecked Sendabl
     }
 
     func stop() {
-        cancelRunningProcess()
+        cancelActiveRun()
     }
 
-    func cancelRunningProcess() {
-        process?.terminate()
-        process = nil
+    func cancelActiveRun() {
+        runLock.withLock {
+            managedRun?.cancel()
+            if let process, process.isRunning { process.terminate() }
+        }
     }
 
     /// Root runs only a binary that root alone can change: the file and every

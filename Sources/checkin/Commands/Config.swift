@@ -79,7 +79,7 @@ struct Config: ParsableCommand {
     var value: String
 
     func run() throws {
-      requireRoot()
+      try requireRoot()
       guard let preference = Preference(rawValue: key) else {
         throw CryptError(.configurationError, "\(key) is not a Crypt setting")
       }

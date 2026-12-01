@@ -1,18 +1,17 @@
 // swift-tools-version:6.0
 import PackageDescription
 
-// Managed Encryption Escrow: the Prefs / Run / Logs window for Crypt. It ships in
-// the Crypt package; checkin, the login plugin and their launchd job are
-// unchanged, and the GUI talks to the engine only through the root helper.
+// Managed Encryption Escrow shares one executable for the window, CLI and
+// privileged service.
 let package = Package(
     name: "ManagedEncryptionEscrow",
     platforms: [
         .macOS(.v14)
     ],
     products: [
-        .executable(name: "ManagedEncryptionEscrowApp", targets: ["ManagedEncryptionEscrowApp"]),
-        .executable(name: "ManagedEncryptionEscrowHelper", targets: ["ManagedEncryptionEscrowHelper"])
+        .executable(name: "managedencryptionescrow", targets: ["ManagedEncryptionEscrowApp"])
     ],
+    dependencies: [.package(name: "Crypt", path: "..")],
     targets: [
         .target(
             name: "ManagedEncryptionEscrowXPC",
@@ -20,17 +19,29 @@ let package = Package(
         ),
         .executableTarget(
             name: "ManagedEncryptionEscrowApp",
-            dependencies: ["ManagedEncryptionEscrowXPC"],
+            dependencies: [
+                "ManagedEncryptionEscrowXPC",
+                "ManagedEncryptionEscrowHelper",
+                .product(name: "CryptCheckin", package: "Crypt"),
+            ],
             path: "Sources/ManagedEncryptionEscrowApp"
         ),
-        .executableTarget(
+        .target(
             name: "ManagedEncryptionEscrowHelper",
-            dependencies: ["ManagedEncryptionEscrowXPC"],
+            dependencies: [
+                "ManagedEncryptionEscrowXPC",
+                .product(name: "CryptCheckin", package: "Crypt"),
+            ],
             path: "Sources/ManagedEncryptionEscrowHelper"
         ),
         .testTarget(
             name: "ManagedEncryptionEscrowAppTests",
-            dependencies: ["ManagedEncryptionEscrowApp", "ManagedEncryptionEscrowXPC"],
+            dependencies: [
+                "ManagedEncryptionEscrowApp",
+                "ManagedEncryptionEscrowHelper",
+                "ManagedEncryptionEscrowXPC",
+                .product(name: "CryptCheckin", package: "Crypt"),
+            ],
             path: "Tests/ManagedEncryptionEscrowAppTests"
         )
     ]

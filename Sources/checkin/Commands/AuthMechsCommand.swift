@@ -18,9 +18,9 @@ struct AuthMechsCommand: ParsableCommand {
     @OptionGroup var logging: LoggingOptions
 
     func run() throws {
-      requireRoot()
+      try requireRoot()
       logging.configureLogging()
-      do { try AuthMechs.run(runner: SystemCommandRunner(), install: true) } catch { fail(error) }
+      do { try AuthMechs.run(runner: SystemCommandRunner(), install: true) } catch { throw reportedFailure(error) }
     }
   }
 
@@ -31,9 +31,9 @@ struct AuthMechsCommand: ParsableCommand {
     @OptionGroup var logging: LoggingOptions
 
     func run() throws {
-      requireRoot()
+      try requireRoot()
       logging.configureLogging()
-      do { try AuthMechs.run(runner: SystemCommandRunner(), install: false) } catch { fail(error) }
+      do { try AuthMechs.run(runner: SystemCommandRunner(), install: false) } catch { throw reportedFailure(error) }
     }
   }
 
@@ -42,11 +42,11 @@ struct AuthMechsCommand: ParsableCommand {
       abstract: "Exit 0 when the mechanisms are in place, non-zero when they are not.")
 
     func run() throws {
-      requireRoot()
+      try requireRoot()
       do {
         try AuthMechs.check(runner: SystemCommandRunner())
       } catch {
-        FileHandle.standardError.write(Data("\(error)\n".utf8))
+        emitCheckinOutput("\(error)", error: true)
         throw ExitCode(CryptExitCode.authMechanismsMissing.rawValue)
       }
     }
