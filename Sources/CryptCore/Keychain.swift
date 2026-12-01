@@ -31,6 +31,50 @@ import os.log
 // with no access control at all, so the deprecated calls stay until Apple
 // offers an equivalent.
 
+public let recoveryKeyLabel = "com.grahamgilbert.crypt.recovery"
+public let systemKeychainPath = "/Library/Keychains/System.keychain"
+
+let legacyCheckinPath = "/Library/Crypt/checkin"
+let managedEscrowAppPath = "/Applications/Utilities/Managed Encryption Escrow.app"
+let managedEscrowBundleID = "com.grahamgilbert.crypt.gui"
+let checkinSigningIdentifier = "checkin"
+
+private func developerIDTeam(at path: String, bundleIdentifier: String?) -> String? {
+  let developerID = "anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
+  let signingRequirement = "identifier \"\(checkinSigningIdentifier)\" and " + developerID
+  let expression = bundleIdentifier.map {
+    signingRequirement + " and info[CFBundleIdentifier] = \"\($0)\""
+  } ?? signingRequirement
+  var requirement: SecRequirement?
+  var code: SecStaticCode?
+  let url = URL(fileURLWithPath: path)
+  guard SecRequirementCreateWithString(expression as CFString, [], &requirement) == errSecSuccess,
+        SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess,
+        let code, let requirement,
+        SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSStrictValidate), requirement) == errSecSuccess else {
+    return nil
+  }
+  var info: CFDictionary?
+  guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
+        let team = (info as? [String: Any])?[kSecCodeInfoTeamIdentifier as String] as? String,
+        !team.isEmpty else {
+    return nil
+  }
+  return team
+}
+
+/// Keep the current readers and grant the successor access only when it
+/// shares the legacy reader's Developer ID signing team.
+func recoveryKeyReaders(
+  configured: [String], signingTeam: (String, String?) -> String? = developerIDTeam(at:bundleIdentifier:)
+) -> [String] {
+  guard #available(macOS 14, *), configured.contains(legacyCheckinPath),
+        !configured.contains(managedEscrowAppPath),
+        let legacyTeam = signingTeam(legacyCheckinPath, nil),
+        signingTeam(managedEscrowAppPath, managedEscrowBundleID) == legacyTeam else { return configured }
+  return configured + [managedEscrowAppPath]
+}
+
 extension Data {
 
   init?(fromHexEncodedString string: String) {
@@ -291,6 +335,47 @@ enum KeychainLookup: Equatable {
     default: self = .failed
     }
   }
+}
+
+public enum RecoveryKeyAccess: String, Equatable {
+  case readable
+  case empty
+  case unavailable
+
+  init(status: OSStatus, hasData: Bool) {
+    switch KeychainLookup(status: status) {
+    case .found: self = hasData ? .readable : .unavailable
+    case .notFound: self = .empty
+    case .failed: self = .unavailable
+    }
+  }
+}
+
+/// Reports whether this executable can read the recovery-key item, without
+/// returning the key, requesting user interaction, or modifying the item.
+public func probeSystemRecoveryKeyAccess() -> RecoveryKeyAccess {
+  probeRecoveryKeyAccess(keychainPath: systemKeychainPath)
+}
+
+func probeRecoveryKeyAccess(keychainPath: String) -> RecoveryKeyAccess {
+  var interactionAllowed = DarwinBoolean(false)
+  guard SecKeychainGetUserInteractionAllowed(&interactionAllowed) == errSecSuccess,
+        SecKeychainSetUserInteractionAllowed(false) == errSecSuccess else { return .unavailable }
+  defer { SecKeychainSetUserInteractionAllowed(interactionAllowed.boolValue) }
+
+  var keychain: SecKeychain?
+  guard SecKeychainOpen(keychainPath, &keychain) == errSecSuccess,
+        let keychain else { return .unavailable }
+
+  let query: [CFString: Any] = [
+    kSecClass: kSecClassGenericPassword,
+    kSecMatchSearchList: [keychain],
+    kSecAttrLabel: recoveryKeyLabel,
+    kSecReturnData: true,
+  ]
+  var result: CFTypeRef?
+  let status = SecItemCopyMatching(query as CFDictionary, &result)
+  return RecoveryKeyAccess(status: status, hasData: (result as? Data)?.isEmpty == false)
 }
 
 /// Retrieves a password from the keychain using a specified label.

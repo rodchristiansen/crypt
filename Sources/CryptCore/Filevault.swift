@@ -258,15 +258,13 @@ private func handleFileVaultOutput(outputData: Data, filepath: String) throws ->
 
   // check if we are using the keychain if not we'll write it the the output file
   if getPref(key: .StoreRecoveryKeyInKeychain) as! Bool {
-    let systemKeychainPath = "/Library/Keychains/System.keychain"
-    var read_apps = getPref(key: .AppsAllowedToReadKey) as! [String]
+    var read_apps = recoveryKeyReaders(configured: getPref(key: .AppsAllowedToReadKey) as! [String])
     var change_apps = getPref(key: .AppsAllowedToChangeKey) as! [String]
     // we need to append empty strings into the arrays which will add the Authorization Framwork paths into lists so we can read and write the key later on.
     read_apps.append("")
     change_apps.append("")
     let invisible = getPref(key: .InvisibleInKeychain) as! Bool
-    let label: String = "com.grahamgilbert.crypt.recovery"
-    guard syncRecoveryKeyToKeychain(label: label, recoveryKey: recoveryKey, keychain: systemKeychainPath, apps: read_apps, owners: change_apps, makeInvisible: invisible) else {
+    guard syncRecoveryKeyToKeychain(label: recoveryKeyLabel, recoveryKey: recoveryKey, keychain: systemKeychainPath, apps: read_apps, owners: change_apps, makeInvisible: invisible) else {
       cryptLog("Error: Failed to sync recovery key to keychain.", log: filevaultLog, type: .error)
       return false
     }

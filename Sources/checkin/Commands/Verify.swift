@@ -17,7 +17,7 @@ struct Verify: AsyncParsableCommand {
   var json = false
 
   func run() async throws {
-    requireRoot()
+    try requireRoot()
     logging.quiet ? logging.configureLogging() : ManagedLog.prepare()
 
     let status = getFVEnabled()
@@ -51,7 +51,8 @@ struct Verify: AsyncParsableCommand {
       authMechanismsInstalled: (try? AuthMechs.check(runner: SystemCommandRunner())) != nil
     )
 
-    print(json ? report.jsonText : report.text)
+    try Task.checkCancellation()
+    emitCheckinOutput(json ? report.jsonText : report.text)
 
     if !report.keyPresent { throw ExitCode(CryptExitCode.noRecoveryKey.rawValue) }
     if report.keyValid == false { throw ExitCode(CryptExitCode.keyInvalid.rawValue) }

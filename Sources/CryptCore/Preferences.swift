@@ -51,7 +51,7 @@ public enum Preference: String, CaseIterable, Sendable {
   public static var defaultPreferences: [Preference: Any] {
     return [
       .AppsAllowedToChangeKey: [],
-      .AppsAllowedToReadKey: ["/Library/Crypt/checkin"],
+      .AppsAllowedToReadKey: [legacyCheckinPath],
       .GenerateNewKey: false,
       .InvisibleInKeychain: false,
       .KeychainUIPromptDescription: "Crypt FileVault Recovery Key",
@@ -100,7 +100,7 @@ private final class ConfigFile: @unchecked Sendable {
   static let shared = ConfigFile()
   let values: [String: Any]
 
-  private init() {
+  init() {
     guard isTrustedConfigFile(atPath: cryptConfigPath),
           let data = FileManager.default.contents(atPath: cryptConfigPath),
           let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
@@ -113,7 +113,17 @@ private final class ConfigFile: @unchecked Sendable {
   }
 }
 
-private var configFileValues: [String: Any] { ConfigFile.shared.values }
+public enum PrivilegedPreferences {
+  @TaskLocal fileprivate static var config: ConfigFile?
+
+  /// Match the old helper's clean process environment and read a fresh
+  /// configuration snapshot at the start of each manual run.
+  public static func withManualRun<T>(
+    _ operation: () async -> T
+  ) async -> T {
+    await $config.withValue(ConfigFile(), operation: operation)
+  }
+}
 
 /// A configuration file is only worth reading when nobody but root could have
 /// written it: a regular file, not a link, owned by root and not writable by
@@ -183,8 +193,8 @@ struct PreferenceLayers {
         guard !CFPreferencesAppValueIsForced(key as CFString, cryptBundleID as CFString) else { return nil }
         return CFPreferencesCopyAppValue(key as CFString, cryptBundleID as CFString)
       },
-      environment: ProcessInfo.processInfo.environment,
-      file: configFileValues
+      environment: PrivilegedPreferences.config == nil ? ProcessInfo.processInfo.environment : [:],
+      file: (PrivilegedPreferences.config ?? ConfigFile.shared).values
     )
   }
 }

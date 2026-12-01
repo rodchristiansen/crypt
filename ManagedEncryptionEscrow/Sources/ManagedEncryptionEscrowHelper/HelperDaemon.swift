@@ -33,8 +33,8 @@ final class HelperService: NSObject, NSXPCListenerDelegate, Sendable {
         _ listener: NSXPCListener,
         shouldAcceptNewConnection connection: NSXPCConnection
     ) -> Bool {
-        // Only our own signed app may connect: its identifier, signed by this
-        // helper's own team.
+        // Only the signed app bundle may connect. The legacy executable shares
+        // its signing identifier for Keychain compatibility but has no GUI Info.plist.
         guard let teamID = ownTeamID else {
             log.error("Rejecting XPC client pid \(connection.processIdentifier): this helper has no Team ID (unsigned or ad-hoc build)")
             return false
@@ -42,7 +42,7 @@ final class HelperService: NSObject, NSXPCListenerDelegate, Sendable {
         // The system checks the requirement against the client's audit token on
         // every message, so a recycled PID cannot impersonate the GUI.
         connection.setCodeSigningRequirement(
-            "identifier \"\(EscrowConstants.appIdentifier)\" and anchor apple generic and certificate leaf[subject.OU] = \"\(teamID)\""
+            "identifier \"\(EscrowConstants.checkinSigningIdentifier)\" and info[CFBundleIdentifier] = \"\(EscrowConstants.appIdentifier)\" and anchor apple generic and certificate leaf[subject.OU] = \"\(teamID)\""
         )
         log.info("Accepted XPC client pid \(connection.processIdentifier) subject to Team ID \(teamID, privacy: .public)")
 
@@ -53,7 +53,7 @@ final class HelperService: NSObject, NSXPCListenerDelegate, Sendable {
         connection.exportedObject = runner
 
         connection.invalidationHandler = { [weak runner] in
-            runner?.cancelRunningProcess()
+            runner?.cancelActiveRun()
         }
 
         connection.resume()
@@ -61,8 +61,12 @@ final class HelperService: NSObject, NSXPCListenerDelegate, Sendable {
     }
 }
 
-let delegate = HelperService()
-let listener = NSXPCListener(machServiceName: kHelperMachServiceName)
-listener.delegate = delegate
-listener.resume()
-RunLoop.current.run()
+package enum HelperDaemon {
+    package static func run() {
+        let delegate = HelperService()
+        let listener = NSXPCListener(machServiceName: kHelperMachServiceName)
+        listener.delegate = delegate
+        listener.resume()
+        withExtendedLifetime(delegate) { RunLoop.current.run() }
+    }
+}

@@ -118,6 +118,7 @@ public struct ServerClient: Sendable {
 
     var lastError: Error = CryptError(.serverUnreachable, "no attempt was made")
     for attempt in 1...configuration.retryAttempts {
+      try Task.checkCancellation()
       do {
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else {
@@ -129,10 +130,11 @@ public struct ServerClient: Sendable {
         }
         return data
       } catch {
+        try Task.checkCancellation()
         lastError = error
         if attempt < configuration.retryAttempts {
           cryptLog(.warning, serverLog, "Escrow attempt \(attempt) failed (\(error)), retrying")
-          try? await Task.sleep(nanoseconds: UInt64(attempt) * 1_000_000_000)
+          try await Task.sleep(nanoseconds: UInt64(attempt) * 1_000_000_000)
         }
       }
     }

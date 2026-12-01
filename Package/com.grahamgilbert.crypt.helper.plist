@@ -6,7 +6,12 @@
 	<string>com.grahamgilbert.crypt.helper</string>
 	<key>ProgramArguments</key>
 	<array>
-		<string>/Applications/Utilities/Managed Encryption Escrow.app/Contents/MacOS/ManagedEncryptionEscrowHelper</string>
+		<string>/Applications/Utilities/Managed Encryption Escrow.app/Contents/MacOS/managedencryptionescrow</string>
+		<string>--helper</string>
+	</array>
+	<key>AssociatedBundleIdentifiers</key>
+	<array>
+		<string>com.grahamgilbert.crypt.gui</string>
 	</array>
 	<key>MachServices</key>
 	<dict>

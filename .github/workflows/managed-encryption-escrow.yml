@@ -4,11 +4,17 @@ on:
   pull_request:
     paths:
       - 'ManagedEncryptionEscrow/**'
+      - 'Package.swift'
+      - 'Sources/checkin/**'
+      - 'Sources/CryptCore/**'
       - '.github/workflows/managed-encryption-escrow.yml'
   push:
     branches: [master]
     paths:
       - 'ManagedEncryptionEscrow/**'
+      - 'Package.swift'
+      - 'Sources/checkin/**'
+      - 'Sources/CryptCore/**'
 
 jobs:
   test:

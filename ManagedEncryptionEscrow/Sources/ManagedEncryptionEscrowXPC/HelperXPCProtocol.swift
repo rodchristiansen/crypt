@@ -15,8 +15,9 @@ public let kHelperMachServiceName = "com.grahamgilbert.crypt.helper"
 public enum EscrowConstants {
     /// Crypt's preference domain. The helper writes only this domain.
     public static let preferenceDomain = "com.grahamgilbert.crypt"
-    /// The signing identifier of the GUI. The helper accepts no other client.
+    /// The signed Info.plist distinguishes the GUI from the legacy executable.
     public static let appIdentifier = "com.grahamgilbert.crypt.gui"
+    public static let checkinSigningIdentifier = "checkin"
     /// The checkin binary, as the Crypt package installs it.
     public static let checkinExecutablePath = "/Library/Crypt/checkin"
     /// Where checkin and the login plugin write crypt.log and its daily rolls.

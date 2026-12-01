@@ -8,11 +8,6 @@
  */
 import Foundation
 
-/// The keychain label under which the plugin stores the recovery key, and the
-/// keychain it stores it in.
-public let recoveryKeyLabel = "com.grahamgilbert.crypt.recovery"
-public let systemKeychainPath = "/Library/Keychains/System.keychain"
-
 /// The check-in: work out whether the machine has a recovery key that the
 /// server has not seen recently, and send it.
 public struct Escrow {
@@ -37,6 +32,7 @@ public struct Escrow {
     let rotateUsedKey = prefBool(.RotateUsedKey)
     let validateKey = prefBool(.ValidateKey)
 
+    try Task.checkCancellation()
     if rotateUsedKey && validateKey && !removePlist {
       cryptLog(.info, escrowLog, "Checking that the current key is valid")
       try rotateInvalidKey(outputPath: outputPath, useKeychain: useKeychain)
@@ -50,6 +46,7 @@ public struct Escrow {
     guard escrowRequired(lastRun: data.lastRun) else { return false }
 
     let response = try await sendKey(data)
+    try Task.checkCancellation()
     let keyRotated = try handleServerRotation(response,
                                               useKeychain: useKeychain,
                                               outputPath: outputPath)
@@ -179,6 +176,7 @@ public struct Escrow {
 
     guard let key = try recoveryKey(useKeychain: useKeychain, outputPath: outputPath) else { return }
     if try validate(recoveryKey: key) { return }
+    try Task.checkCancellation()
 
     cryptLog(.warning, escrowLog, "The recovery key we hold is not valid, removing it")
     try removeKey(useKeychain: useKeychain, outputPath: outputPath)

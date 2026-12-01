@@ -41,7 +41,7 @@ lint:
 	swift build -Xswiftc -warnings-as-errors 2>/dev/null || swift build
 
 build: check_variables clean-crypt build_binary
-	xcodebuild -project Crypt.xcodeproj -configuration Release -scheme Crypt -derivedDataPath ./build OTHER_CODE_SIGN_FLAGS="--timestamp" CODE_SIGN_IDENTITY="${DEV_APP_CERT}" CRYPT_BUILD_NUMBER="${CRYPT_BUILD_NUMBER}"
+	xcodebuild -project Crypt.xcodeproj -configuration Release -scheme Crypt -derivedDataPath ./build -arch arm64 OTHER_CODE_SIGN_FLAGS="--timestamp" CODE_SIGN_IDENTITY="${DEV_APP_CERT}" CRYPT_BUILD_NUMBER="${CRYPT_BUILD_NUMBER}"
 
 
 clean-crypt:
@@ -60,12 +60,12 @@ pack-scripts:
 	@sudo ${INSTALL} -o root -g wheel -m 755 Package/postinstall ${SCRIPT_D}
 	@sudo ${INSTALL} -o root -g wheel -m 755 Package/preinstall ${SCRIPT_D}
 
-# swift build produces one universal binary from both slices, so there is no
+# SwiftPM builds a single arm64 binary, so there is no
 # lipo step and no separate toolchain to point at.
 build_binary: version
-	MACOSX_DEPLOYMENT_TARGET=13.0 swift build -c release --arch arm64 --arch x86_64 --product checkin
+	MACOSX_DEPLOYMENT_TARGET=13.0 swift build -c release --arch arm64 --product checkin
 	@mkdir -p build
-	@/bin/cp "$$(MACOSX_DEPLOYMENT_TARGET=13.0 swift build -c release --arch arm64 --arch x86_64 --product checkin --show-bin-path)/checkin" build/checkin
+	@/bin/cp "$$(MACOSX_DEPLOYMENT_TARGET=13.0 swift build -c release --arch arm64 --product checkin --show-bin-path)/checkin" build/checkin
 	@sudo chown root:wheel build/checkin
 	@sudo chmod 755 build/checkin
 

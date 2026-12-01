@@ -21,6 +21,21 @@ final class ServerClientTests: XCTestCase {
     XCTAssertEqual(withoutSlash.checkinURL.absoluteString, "https://crypt.example.com/checkin/")
   }
 
+  func testCancelledEscrowDoesNotEnterTheRetryLoop() async throws {
+    let url = try XCTUnwrap(URL(string: "https://escrow.example.invalid"))
+    let client = ServerClient(configuration: ServerConfiguration(url: url))
+    let operation = Task {
+      withUnsafeCurrentTask { $0?.cancel() }
+      return try await client.post(form: [:])
+    }
+    do {
+      _ = try await operation.value
+      XCTFail("A cancelled run must not send the request.")
+    } catch is CancellationError {
+      // A cancelled URL session request would report URLError instead.
+    }
+  }
+
   func testDecodesRotationInstruction() throws {
     let asked = try JSONDecoder().decode(CheckinResponse.self,
                                          from: Data(#"{"rotation_required": true}"#.utf8))

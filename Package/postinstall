@@ -9,47 +9,145 @@ set -e
 
 TARGET="${3%/}"
 
-# Replace a running launchd job with the one on disk. bootout returns before
-# launchd has finished tearing the old job down, so wait for it to go, then
-# bootstrap, retrying once. Never fails the install.
-reload_daemon() {
-    local label="$1" plist="$2" output i
-    /bin/launchctl bootout "system/${label}" 2>/dev/null || true
-    # A job unloaded with `launchctl unload -w` (or `disable`) stays on
-    # launchd's disabled list, and bootstrap then fails with error 5. Before
-    # this pkg dropped its restart, the reboot hid that; clear it explicitly.
-    /bin/launchctl enable "system/${label}" 2>/dev/null || true
-    for i in {1..10}; do
-        /bin/launchctl print "system/${label}" >/dev/null 2>&1 || break
-        /bin/sleep 0.5
-    done
-    for i in 1 2; do
-        if output=$(/bin/launchctl bootstrap system "${plist}" 2>&1); then
-            echo "Loaded ${label}"
-            return 0
-        fi
-        /bin/sleep 1
-    done
-    echo "WARNING: launchctl bootstrap failed for ${label}: ${output}"
-    return 0
+# Verify launchd's program and full command line. The label alone also
+# matches a stale job left by a failed bootout.
+daemon_ready() {
+    local label="$1" executable="$2" role="$3" job
+    job=$(/bin/launchctl print "system/${label}" 2>/dev/null) || return 1
+    [[ "${job}" == *"program = ${executable}"$'\n'* ]] || return 1
+    local arguments="arguments = {"$'\n\t\t'"${executable}"$'\n'
+    if [[ -n "${role}" ]]; then
+        arguments+=$'\t\t'"${role}"$'\n'
+    fi
+    [[ "${job}" == *"${arguments}"$'\t}'* ]]
 }
 
-# The login plugin needs no reload: SecurityAgent loads Crypt.bundle afresh at
-# each login, so the new build takes effect at the next one. checkin is a
-# LaunchDaemon, so reload it here and the new binary runs now rather than at
-# the next start-up. That is why this package asks for no restart.
+# bootout can return before launchd finishes unloading a job. Time out
+# explicitly before attempting to register a replacement under that label.
+reload_daemon() {
+    local label="$1" plist="$2" executable="$3" role="$4" output attempt
+    /bin/launchctl bootout "system/${label}" 2>/dev/null || true
+    # Clear the persistent override left by the older unload -w flow.
+    /bin/launchctl enable "system/${label}" 2>/dev/null || true
+    for attempt in {1..10}; do
+        /bin/launchctl print "system/${label}" >/dev/null 2>&1 || break
+        if (( attempt < 10 )); then /bin/sleep 0.5; fi
+    done
+    if /bin/launchctl print "system/${label}" >/dev/null 2>&1; then
+        echo "ERROR: ${label} did not finish unloading"
+        return 1
+    fi
+    for attempt in {1..10}; do
+        output=$(/bin/launchctl bootstrap system "${plist}" 2>&1) || true
+        if daemon_ready "${label}" "${executable}" "${role}"; then
+            echo "Loaded ${label} with ${executable}"
+            return 0
+        fi
+        echo "${label}: registration attempt ${attempt} did not load the expected command: ${output}"
+        if (( attempt < 10 )); then /bin/sleep 1; fi
+    done
+    return 1
+}
+
+APP_PATH="${TARGET}/Applications/Utilities/Managed Encryption Escrow.app"
+APP_EXECUTABLE="${APP_PATH}/Contents/MacOS/managedencryptionescrow"
+LEGACY_CHECKIN="/Library/Crypt/checkin"
 CHECKIN_LABEL="com.grahamgilbert.crypt"
 CHECKIN_PLIST="${TARGET}/Library/LaunchDaemons/${CHECKIN_LABEL}.plist"
-if [[ -z "${TARGET}" && -f "${CHECKIN_PLIST}" ]]; then
-    /bin/chmod 644 "${CHECKIN_PLIST}" || true
-    /usr/sbin/chown root:wheel "${CHECKIN_PLIST}" || true
-    reload_daemon "${CHECKIN_LABEL}" "${CHECKIN_PLIST}"
+BUNDLED_CHECKIN="${APP_PATH}/Contents/Library/LaunchDaemons/${CHECKIN_LABEL}.plist"
+os_major=$(/usr/bin/sw_vers -productVersion | /usr/bin/cut -d. -f1)
+
+managed_can_escrow() {
+    local requirement app_access legacy_access
+    if (( os_major < 14 )); then
+        echo "The bundled escrow command requires macOS 14 or later"
+        return 1
+    fi
+    if [[ ! -x "${APP_EXECUTABLE}" || ! -f "${BUNDLED_CHECKIN}" ]]; then
+        echo "The bundled escrow executable or LaunchDaemon is missing"
+        return 1
+    fi
+    if [[ "$(/usr/libexec/PlistBuddy -c 'Print :Label' "${BUNDLED_CHECKIN}")" != "${CHECKIN_LABEL}" ||
+          "$(/usr/libexec/PlistBuddy -c 'Print :BundleProgram' "${BUNDLED_CHECKIN}")" != Contents/MacOS/managedencryptionescrow ||
+          "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "${BUNDLED_CHECKIN}")" != managedencryptionescrow ||
+          "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:1' "${BUNDLED_CHECKIN}")" != --cli ]] ||
+       /usr/libexec/PlistBuddy -c 'Print :ProgramArguments:2' "${BUNDLED_CHECKIN}" >/dev/null 2>&1; then
+        echo "The bundled escrow LaunchDaemon does not specify the expected command"
+        return 1
+    fi
+
+    # The signing pipeline also checks this. Recheck the exact identity on the
+    # device before asking the bundled executable to open the System Keychain.
+    requirement=$(/usr/bin/codesign -d -r- "${LEGACY_CHECKIN}" 2>&1 |
+        /usr/bin/sed -n 's/^designated => //p')
+    if [[ -z "${requirement}" ]] || ! /usr/bin/codesign --verify --strict -R "=${requirement}" "${APP_PATH}"; then
+        echo "The escrow app could not be verified against the checkin signing requirement"
+        return 1
+    fi
+
+    if ! app_access=$("${APP_EXECUTABLE}" --cli keychain-access); then
+        echo "The escrow app could not confirm access to the System Keychain item"
+        return 1
+    fi
+    case "${app_access}" in
+        readable) return 0 ;;
+        empty)
+            # Confirm that absence is the same for the old identity. An ACL
+            # that hides an existing item must not silently switch the job.
+            if legacy_access=$("${LEGACY_CHECKIN}" keychain-access) && [[ "${legacy_access}" == empty ]]; then
+                return 0
+            fi
+            echo "The escrow app and checkin could not both confirm that the System Keychain item is absent"
+            return 1
+            ;;
+        *)
+            echo "The escrow app returned an unexpected System Keychain probe result"
+            return 1
+            ;;
+    esac
+}
+
+load_checkin() {
+    if managed_can_escrow; then
+        local stage
+        stage=$(/usr/bin/mktemp -d "${CHECKIN_PLIST:h}/.crypt.XXXXXX") || return 1
+        if /bin/cp -p "${CHECKIN_PLIST}" "${stage}/legacy.plist" &&
+           /bin/cp "${BUNDLED_CHECKIN}" "${stage}/managed.plist" &&
+           /usr/libexec/PlistBuddy -c 'Delete :BundleProgram' "${stage}/managed.plist" &&
+           /usr/libexec/PlistBuddy -c "Set :ProgramArguments:0 ${APP_EXECUTABLE}" "${stage}/managed.plist" &&
+           /usr/bin/plutil -lint "${stage}/managed.plist" >/dev/null &&
+           /usr/sbin/chown root:wheel "${stage}/managed.plist" &&
+           /bin/chmod 644 "${stage}/managed.plist" &&
+           /bin/mv -f "${stage}/managed.plist" "${CHECKIN_PLIST}"; then
+            if reload_daemon "${CHECKIN_LABEL}" "${CHECKIN_PLIST}" "${APP_EXECUTABLE}" --cli; then
+                /bin/rm "${stage}/legacy.plist"
+                /bin/rmdir "${stage}"
+                echo "Scheduled escrow uses Managed Encryption Escrow"
+                return 0
+            fi
+            # Preserve a bootable schedule if the conversion fails after
+            # replacing the plist. Both executables are still installed.
+            /bin/mv -f "${stage}/legacy.plist" "${CHECKIN_PLIST}" || return 1
+        else
+            for file in "${stage}"/*.plist(N); do /bin/rm "$file"; done
+        fi
+        /bin/rmdir "${stage}"
+    fi
+
+    echo "Scheduled escrow uses the compatible checkin executable"
+    reload_daemon "${CHECKIN_LABEL}" "${CHECKIN_PLIST}" "${LEGACY_CHECKIN}" ""
+}
+
+# SecurityAgent loads the new login plug-in at the next login. Start the
+# scheduled job on the booted volume now so no restart is needed.
+if [[ -z "${TARGET}" ]]; then
+    /bin/chmod 644 "${CHECKIN_PLIST}"
+    /usr/sbin/chown root:wheel "${CHECKIN_PLIST}"
+    load_checkin || { echo "ERROR: no escrow LaunchDaemon could be registered"; exit 1; }
 fi
 
 # Managed Encryption Escrow: the Prefs / Run / Logs window and its privileged
-# helper ship in this package. Nothing below may fail the install: the login
-# plugin is already registered, and the window is optional.
-APP_PATH="${TARGET}/Applications/Utilities/Managed Encryption Escrow.app"
+# service ship in this package.
 HELPER_LABEL="com.grahamgilbert.crypt.helper"
 HELPER_PLIST="${TARGET}/Library/LaunchDaemons/${HELPER_LABEL}.plist"
 HELPER_MIN_MACOS=14
@@ -63,8 +161,8 @@ if /usr/sbin/pkgutil --volume "${TARGET:-/}" --pkg-info com.grahamgilbert.crypt.
 fi
 
 if [[ ! -f "${HELPER_PLIST}" ]]; then
-    echo "WARNING: ${HELPER_PLIST} is missing; the escrow window cannot run checkin"
-    exit 0
+    echo "ERROR: ${HELPER_PLIST} is missing; the escrow window cannot run checkin"
+    exit 1
 fi
 /bin/chmod 644 "${HELPER_PLIST}"
 /usr/sbin/chown root:wheel "${HELPER_PLIST}"
@@ -78,7 +176,6 @@ fi
 
 # The window and helper need macOS 14; checkin and the plugin do not. On an
 # older Mac leave the helper unloaded instead of refusing the whole install.
-os_major=$(/usr/bin/sw_vers -productVersion | /usr/bin/cut -d. -f1)
 if (( os_major < HELPER_MIN_MACOS )); then
     echo "macOS ${os_major} is older than ${HELPER_MIN_MACOS}; the escrow helper is not loaded"
     /bin/launchctl bootout "system/${HELPER_LABEL}" 2>/dev/null || true
@@ -86,5 +183,8 @@ if (( os_major < HELPER_MIN_MACOS )); then
 fi
 
 # Restart the helper so it runs the binary just installed.
-reload_daemon "${HELPER_LABEL}" "${HELPER_PLIST}"
+reload_daemon "${HELPER_LABEL}" "${HELPER_PLIST}" "${APP_EXECUTABLE}" --helper || {
+    echo "ERROR: the Managed Encryption Escrow privileged service could not be registered"
+    exit 1
+}
 exit 0

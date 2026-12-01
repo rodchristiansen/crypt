@@ -38,34 +38,38 @@ echo "Building the authorisation plugin"
 # build. Leave the script sandbox off so that phase can still run, and stamp
 # the built bundle directly below.
 xcodebuild -project Crypt.xcodeproj -configuration Release -scheme Crypt \
-    -derivedDataPath "$WORK/xcode" -arch arm64 -arch x86_64 ONLY_ACTIVE_ARCH=NO \
+    -derivedDataPath "$WORK/xcode" -arch arm64 ONLY_ACTIVE_ARCH=NO \
     CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= \
     ENABLE_USER_SCRIPT_SANDBOXING=NO CRYPT_BUILD_NUMBER="$BUILD_NUMBER" \
     build >"$WORK/xcodebuild.log" 2>&1 || { tail -40 "$WORK/xcodebuild.log" >&2; exit 1; }
 git checkout -- Crypt/Info.plist 2>/dev/null || true
 
 PLUGIN_SRC="$WORK/xcode/Build/Products/Release/$PLUGIN_NAME"
+PLUGIN_EXECUTABLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$PLUGIN_SRC/Contents/Info.plist")"
+[[ "$(lipo -archs "$PLUGIN_SRC/Contents/MacOS/$PLUGIN_EXECUTABLE")" == arm64 ]] || {
+    echo "The authorization plugin must be arm64-only" >&2
+    exit 1
+}
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$PLUGIN_SRC/Contents/Info.plist"
 codesign --force --sign - "$PLUGIN_SRC"
 
 echo "Building checkin"
 SHORT_VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Crypt/Info.plist)
 /usr/bin/sed -i '' "s/^let cryptVersion = .*/let cryptVersion = \"${SHORT_VERSION}\"/" Sources/checkin/Version.swift
-MACOSX_DEPLOYMENT_TARGET=13.0 swift build -c release --arch arm64 --arch x86_64 --product checkin
-# The universal output folder differs between toolchains, so ask for it.
-CHECKIN_BIN="$(MACOSX_DEPLOYMENT_TARGET=13.0 swift build -c release --arch arm64 --arch x86_64 --product checkin --show-bin-path)/checkin"
+MACOSX_DEPLOYMENT_TARGET=13.0 swift build -c release --arch arm64 --product checkin
+# The output folder differs between toolchains, so ask for it.
+CHECKIN_BIN="$(MACOSX_DEPLOYMENT_TARGET=13.0 swift build -c release --arch arm64 --product checkin --show-bin-path)/checkin"
 archs="$(lipo -archs "$CHECKIN_BIN")"
-[[ "$archs" == *arm64* && "$archs" == *x86_64* ]] || { echo "checkin is not universal: $archs" >&2; exit 1; }
+[[ "$archs" == arm64 ]] || { echo "checkin is not arm64-only: $archs" >&2; exit 1; }
 git checkout -- Sources/checkin/Version.swift 2>/dev/null || true
 
 echo "Building Managed Encryption Escrow"
 ESCROW_APP_PATH="Applications/Utilities/Managed Encryption Escrow.app"
 make -C ManagedEncryptionEscrow app VERSION="$VERSION"
 ESCROW_APP="ManagedEncryptionEscrow/build/pkg-root/$ESCROW_APP_PATH"
-for bin in "$ESCROW_APP/Contents/MacOS/ManagedEncryptionEscrow" "$ESCROW_APP/Contents/MacOS/ManagedEncryptionEscrowHelper"; do
-    archs="$(lipo -archs "$bin")"
-    [[ "$archs" == *arm64* && "$archs" == *x86_64* ]] || { echo "$bin is not universal: $archs" >&2; exit 1; }
-done
+bin="$ESCROW_APP/Contents/MacOS/managedencryptionescrow"
+archs="$(lipo -archs "$bin")"
+[[ "$archs" == arm64 ]] || { echo "$bin is not arm64-only: $archs" >&2; exit 1; }
 
 echo "Staging the payload"
 install -d -m 755 "$ROOT/Library/Security/SecurityAgentPlugins" "$ROOT/Library/Crypt" \
@@ -106,9 +110,19 @@ grep -q "CFBundleVersion=\"$BUILD_NUMBER\"" "$expanded/Crypt.pkg/PackageInfo" ||
 }
 # Fail the release if any part of the escrow window is missing.
 payload="$(pkgutil --payload-files "$OUT_DIR/Crypt-${VERSION}.pkg")"
-for f in "./$ESCROW_APP_PATH/Contents/MacOS/ManagedEncryptionEscrow" \
-    "./$ESCROW_APP_PATH/Contents/MacOS/ManagedEncryptionEscrowHelper" \
-    "./Library/LaunchDaemons/com.grahamgilbert.crypt.helper.plist"; do
-    grep -qxF "$f" <<<"$payload" || { echo "payload is missing $f" >&2; exit 1; }
+app_executables="$(grep '/Managed Encryption Escrow.app/Contents/MacOS/' <<<"$payload")"
+[[ "$app_executables" == "./$ESCROW_APP_PATH/Contents/MacOS/managedencryptionescrow" ]] || {
+    echo "Expected one managedencryptionescrow executable in the app bundle" >&2
+    exit 1
+}
+grep -qxF "./Library/LaunchDaemons/com.grahamgilbert.crypt.helper.plist" <<<"$payload" || {
+    echo "payload is missing the escrow helper service definition" >&2
+    exit 1
+}
+for label in com.grahamgilbert.crypt com.grahamgilbert.crypt.helper; do
+    grep -qxF "./$ESCROW_APP_PATH/Contents/Library/LaunchDaemons/$label.plist" <<<"$payload" || {
+        echo "payload is missing the bundled service definition for $label" >&2
+        exit 1
+    }
 done
 echo "Built $OUT_DIR/Crypt-${VERSION}.pkg (Crypt.bundle $BUILD_NUMBER)"
