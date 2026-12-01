@@ -12,6 +12,13 @@ final class KeychainMigrationTests: XCTestCase {
   }
 
   func testProbeReadsOnlyTheRecoveryItemFromAnIsolatedKeychain() throws {
+    var interactionBefore = DarwinBoolean(false)
+    XCTAssertEqual(SecKeychainGetUserInteractionAllowed(&interactionBefore), errSecSuccess)
+    // Fixture creation and item insertion can ask SecurityAgent for approval
+    // on a headless runner. Keep those calls noninteractive as well as the probe.
+    XCTAssertEqual(SecKeychainSetUserInteractionAllowed(false), errSecSuccess)
+    defer { XCTAssertEqual(SecKeychainSetUserInteractionAllowed(interactionBefore.boolValue), errSecSuccess) }
+
     let directory = FileManager.default.temporaryDirectory
       .appendingPathComponent(UUID().uuidString, isDirectory: true)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
@@ -35,8 +42,6 @@ final class KeychainMigrationTests: XCTestCase {
     let keychain = try XCTUnwrap(created)
     XCTAssertEqual(SecKeychainSetSearchList(searchList), errSecSuccess)
 
-    var interactionBefore = DarwinBoolean(false)
-    XCTAssertEqual(SecKeychainGetUserInteractionAllowed(&interactionBefore), errSecSuccess)
     XCTAssertEqual(probeRecoveryKeyAccess(keychainPath: location), .empty)
 
     let baseItem: [CFString: Any] = [
@@ -61,7 +66,7 @@ final class KeychainMigrationTests: XCTestCase {
     XCTAssertEqual(probeRecoveryKeyAccess(keychainPath: location), .unavailable)
     var interactionAfter = DarwinBoolean(false)
     XCTAssertEqual(SecKeychainGetUserInteractionAllowed(&interactionAfter), errSecSuccess)
-    XCTAssertEqual(interactionBefore.boolValue, interactionAfter.boolValue)
+    XCTAssertFalse(interactionAfter.boolValue)
   }
 
   func testRespectsCustomReaderPolicy() {
