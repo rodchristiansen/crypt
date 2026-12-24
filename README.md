@@ -175,7 +175,7 @@ $ sudo defaults write /Library/Preferences/com.grahamgilbert.crypt LogLevel -str
 
 ### PostRunCommand
 
-This is a command that is run after Crypt has detected an error condition with a stored key that cannot be resolved silently - either it has failed validation or the server has instructed the client to rotate the key. These cannot be resolved silently on APFS volumes, so the user will need to log in again. If you have a tool that can enforce a logout or a reboot, you can run it here. This preference can either be a string if your command has no spaces, or an array if there are spaces in the command.
+A command run after Crypt removes a key, because it failed validation or the server asked for a rotation. A new key needs the user to log in again, so use this to prompt a logout or reboot if you have a tool that can. Give one program as a string, its full path, and it is passed the output path. Give a program with arguments as an array, and it gets exactly those arguments. No shell is involved. The command is started and left to run: `checkin` does not wait for it, and its failure changes nothing.
 
 ### AppsAllowedToChangeKey
 

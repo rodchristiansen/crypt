@@ -61,7 +61,7 @@ final class UnsentKeyTests: EscrowTestCase {
     let keys = keys
     let subject = Escrow(runner: runner, keys: keys, settings: prefs.settings,
                          send: { _ in keys.stored = .key("NEW-KEY"); return CheckinResponse(rotationRequired: false) },
-                         consoleUser: { "student" }, keyFileOwner: getuid())
+                         consoleUser: { "student" }, launch: { _, _ in true }, keyFileOwner: getuid())
     do { _ = try await subject.run(); XCTFail("should fail") } catch {}
     XCTAssertEqual(keys.stored, .key("NEW-KEY"))
     XCTAssertTrue(plistExists)

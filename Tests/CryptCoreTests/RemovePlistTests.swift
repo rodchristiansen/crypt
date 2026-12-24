@@ -8,11 +8,11 @@ final class RemovePlistTests: EscrowTestCase {
     try super.setUpWithError()
     keys.stored = .key("KEY")
     prefs.values[.RemovePlist] = true
-    prefs.values[.PostRunCommand] = "/post-run"
+    prefs.values[.PostRunCommand] = "/usr/bin/true"
     prefs.values[.LastEscrow] = Date(timeIntervalSinceNow: -86400)
   }
 
-  private var postRuns: Int { runner.calls.filter { $0.first == "/post-run" }.count }
+  private var postRuns: Int { runner.calls.filter { $0.first == "/usr/bin/true" }.count }
 
   func testRemovesAKeyTheServerAsksToRotate() async throws {
     server.rotationRequired = true

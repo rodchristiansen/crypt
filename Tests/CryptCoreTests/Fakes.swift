@@ -39,6 +39,7 @@ final class FakeRunner: CommandRunning, @unchecked Sendable {
   var keyValid = "true"
   var fileVault = "FileVault is On."
   var calls: [[String]] = []
+  var launches = true
 
   func run(_ path: String, _ arguments: [String], stdin: Data?) throws -> CommandResult {
     calls.append([path] + arguments)
@@ -89,7 +90,9 @@ class EscrowTestCase: XCTestCase {
   func escrow(console: String? = "student", owner: uid_t = getuid()) -> Escrow {
     Escrow(runner: runner, keys: keys, settings: prefs.settings,
            send: { [server] in try await server.send($0) },
-           consoleUser: { console }, keyFileOwner: owner)
+           consoleUser: { console },
+           launch: { [runner] in runner.calls.append([$0] + $1); return runner.launches },
+           keyFileOwner: owner)
   }
 
   func writePlist(_ key: String, mode: Int = 0o600, path: String? = nil) throws {

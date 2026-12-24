@@ -16,23 +16,27 @@ public struct Escrow: Sendable {
   let settings: Settings
   let send: @Sendable (CryptData) async throws -> CheckinResponse
   let consoleUser: @Sendable () -> String?
+  /// Starts the post-run command without waiting for it.
+  let launch: @Sendable (String, [String]) -> Bool
   /// Who must own a key file for it to be believed. Root, except in tests.
   let keyFileOwner: uid_t
 
   public init(runner: CommandRunning = SystemCommandRunner()) {
     self.init(runner: runner, keys: SystemKeyStore(), settings: .live,
               send: { try await Escrow.post($0) },
-              consoleUser: { DeviceInfo.consoleUser }, keyFileOwner: 0)
+              consoleUser: { DeviceInfo.consoleUser }, launch: launchDetached, keyFileOwner: 0)
   }
 
   init(runner: CommandRunning, keys: RecoveryKeyStoring, settings: Settings,
        send: @escaping @Sendable (CryptData) async throws -> CheckinResponse,
-       consoleUser: @escaping @Sendable () -> String?, keyFileOwner: uid_t) {
+       consoleUser: @escaping @Sendable () -> String?,
+       launch: @escaping @Sendable (String, [String]) -> Bool, keyFileOwner: uid_t) {
     self.runner = runner
     self.keys = keys
     self.settings = settings
     self.send = send
     self.consoleUser = consoleUser
+    self.launch = launch
     self.keyFileOwner = keyFileOwner
   }
 
@@ -325,7 +329,7 @@ public struct Escrow: Sendable {
       cryptLog(.info, escrowLog, "The server asked for a key rotation, removing the used key")
       try removeKey(useKeychain: useKeychain, outputPath: outputPath)
       rotated = true
-      try runPostRunCommand(useKeychain: useKeychain, outputPath: outputPath)
+      runPostRunCommand(useKeychain: useKeychain, outputPath: outputPath)
     }
     return rotated
   }
@@ -358,7 +362,7 @@ public struct Escrow: Sendable {
 
     cryptLog(.warning, escrowLog, "The recovery key we hold is not valid, removing it")
     try removeKey(useKeychain: useKeychain, outputPath: outputPath)
-    try runPostRunCommand(useKeychain: useKeychain, outputPath: outputPath)
+    runPostRunCommand(useKeychain: useKeychain, outputPath: outputPath)
     throw CryptError(.keyInvalid, "removed an invalid recovery key")
   }
 
@@ -400,20 +404,38 @@ public struct Escrow: Sendable {
 
   // MARK: - Post-run command
 
-  /// Runs the administrator's command once the key has gone, so a machine that
-  /// needs a new key can be told to log the user out or show a notification.
-  func runPostRunCommand(useKeychain: Bool, outputPath: String) throws {
-    let command: String
-    switch settings.get(.PostRunCommand) {
-    case let text as String: command = text
-    case let parts as [String]: command = parts.joined(separator: " ")
-    default: return
-    }
-    guard !command.isEmpty else { return }
+  /// Starts the administrator's command once the key has gone, so a machine that
+  /// needs a new key can be told to log the user out or show a notification. It
+  /// is not waited for, and its failure changes nothing.
+  func runPostRunCommand(useKeychain: Bool, outputPath: String) {
     guard useKeychain || !FileManager.default.fileExists(atPath: outputPath) else { return }
+    guard let command = postRunCommand(outputPath: outputPath) else { return }
 
-    cryptLog(.info, escrowLog, "Running the post-run command")
-    _ = try runner.check(command, [outputPath])
-    cryptLog(.info, escrowLog, "Post-run command successful")
+    cryptLog(.info, escrowLog, "Starting the post-run command \(command.path)")
+    if !launch(command.path, command.arguments) {
+      cryptLog(.error, escrowLog, "Could not start the post-run command \(command.path)")
+    }
+  }
+
+  /// A string is the path of one program, which is given the output path, as
+  /// before. An array of two or more is a program and its own arguments. Nothing
+  /// is split on spaces or handed to a shell.
+  func postRunCommand(outputPath: String) -> (path: String, arguments: [String])? {
+    let parts: [String]
+    switch settings.get(.PostRunCommand) {
+    case let text as String: parts = [text]
+    case let list as [String]: parts = list
+    default: return nil
+    }
+    guard let path = parts.first, !path.isEmpty else { return nil }
+    var isDirectory = ObjCBool(false)
+    guard path.hasPrefix("/"), FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory),
+          !isDirectory.boolValue, FileManager.default.isExecutableFile(atPath: path)
+    else {
+      cryptLog(.error, escrowLog,
+               "Skipping PostRunCommand, \(path) is not a program. Give arguments as an array")
+      return nil
+    }
+    return (path, parts.count == 1 ? [outputPath] : Array(parts.dropFirst()))
   }
 }
