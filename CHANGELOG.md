@@ -29,6 +29,8 @@ once rather than twice in two languages. The Go and Bazel trees are gone.
 - `PostRunCommand` takes a program and its arguments as an array, runs without
   a shell, and is left running on its own, so it cannot fail or delay the
   check-in.
+- Keys are validated only when a check-in is due, at most once per
+  `KeyEscrowInterval`.
 
 ### Enhancements
 

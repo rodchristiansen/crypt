@@ -59,7 +59,6 @@ public struct Escrow: Sendable {
     claimPendingKeys(outputPath: outputPath, owner: keyFileOwner)
     // RemovePlist is about the output file; a keychain key is checked either way.
     if rotateUsedKey && validateKey && (useKeychain || !removePlist) {
-      cryptLog(.info, escrowLog, "Checking that the current key is valid")
       try rotateInvalidKey(outputPath: outputPath, useKeychain: useKeychain)
     }
 
@@ -143,7 +142,8 @@ public struct Escrow: Sendable {
   func unsentKey(at path: String) -> String? {
     guard let file = readKeyFile(atPath: path, owner: keyFileOwner) else { return nil }
     let current = file.isCurrent(keychainDate: settings.get(.KeychainKeyDate) as? Date)
-    let verdict = current && consoleUser() == nil ? nil : try? validate(recoveryKey: file.key)
+    let skip = (current && consoleUser() == nil) || !validationDue()
+    let verdict = skip ? nil : try? validateNow(file.key)
     // Validation is unreliable at the login window, so a no only counts with a user logged in.
     if verdict == false, consoleUser() != nil, fileVaultIsOn() {
       cryptLog(.warning, escrowLog, "The key in \(path) no longer unlocks the disk")
@@ -271,6 +271,24 @@ public struct Escrow: Sendable {
     return false
   }
 
+  // MARK: - Validation
+
+  /// Validation runs fdesetup, so it happens at most once per KeyEscrowInterval.
+  private func validationDue(now: Date = Date()) -> Bool {
+    intervalPassed(since: settings.date(.LastValidation), now: now) && !backingOff()
+  }
+
+  private func intervalPassed(since last: Date?, now: Date = Date()) -> Bool {
+    guard let last else { return true }
+    let elapsed = now.timeIntervalSince(last)
+    return elapsed < 0 || elapsed >= TimeInterval(settings.int(.KeyEscrowInterval)) * 3600
+  }
+
+  private func validateNow(_ key: String) throws -> Bool {
+    _ = settings.set(.LastValidation, Date())
+    return try validate(recoveryKey: key)
+  }
+
   // MARK: - Refusals
 
   /// Waits after a first, second, third... refusal, in seconds. The last repeats.
@@ -348,11 +366,16 @@ public struct Escrow: Sendable {
     }
     if !useKeychain, !FileManager.default.fileExists(atPath: outputPath) { return }
 
+    // Only when a check-in is due.
+    let lastSent = useKeychain ? settings.date(.LastEscrow) : (try? CryptData.read(from: outputPath))?.lastRun
+    guard intervalPassed(since: lastSent), validationDue() else { return }
+
     guard let key = try recoveryKey(useKeychain: useKeychain, outputPath: outputPath) else { return }
+    cryptLog(.info, escrowLog, "Checking that the current key is valid")
     // A check that cannot be made, or that means nothing while FileVault is not
     // fully on, must not cost the key or stop the check-in.
     do {
-      if try validate(recoveryKey: key) { return }
+      if try validateNow(key) { return }
     } catch {
       cryptLog(.warning, escrowLog, "\(error)")
       return

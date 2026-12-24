@@ -38,6 +38,7 @@ final class StaleKeyTests: EscrowTestCase {
 
     for answer in ["false", "Error: unavailable"] {
       runner.keyValid = answer
+      prefs.values[.LastValidation] = nil
       let sent = try await escrow(console: nil).run()
       XCTAssertFalse(sent, answer)
     }
@@ -45,6 +46,7 @@ final class StaleKeyTests: EscrowTestCase {
     XCTAssertEqual(presence(accepts: false), .missing)
 
     runner.keyValid = "true"
+    prefs.values[.LastValidation] = nil
     _ = try await escrow(console: nil).run()
     XCTAssertEqual(server.sent, ["OLDER-KEY"])
     XCTAssertEqual(presence(accepts: true), .held)
