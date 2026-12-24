@@ -52,6 +52,7 @@ public struct Escrow: Sendable {
     let validateKey = settings.bool(.ValidateKey)
 
     try Task.checkCancellation()
+    claimPendingKeys(outputPath: outputPath, owner: keyFileOwner)
     // RemovePlist is about the output file; a keychain key is checked either way.
     if rotateUsedKey && validateKey && (useKeychain || !removePlist) {
       cryptLog(.info, escrowLog, "Checking that the current key is valid")

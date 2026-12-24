@@ -72,6 +72,7 @@ class Check: Crypt {
 
       let useKeychain = prefBool(.StoreRecoveryKeyInKeychain)
       let generateKey = prefBool(.GenerateNewKey)
+      claimPendingKeys(outputPath: filepath)
 
       if shouldGenerateKey(presence: keyPresence(useKeychain: useKeychain, outputPath: filepath),
                            username: username as String, useKeychain: useKeychain, removePlist: removePlist,

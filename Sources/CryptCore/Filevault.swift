@@ -83,8 +83,11 @@ private final class ResultBox: @unchecked Sendable {
 /// Runs a command, waiting no longer than `timeout`. A command still running is
 /// left to finish, never killed, and `completion` runs when it does. Returns
 /// false when the wait timed out. A command that cannot start reports status -1.
+/// With `capture` the output goes straight to that new root-only file, so it
+/// lands even if this process has gone; the caller removes the file.
 @discardableResult
 func runBounded(_ path: String, _ arguments: [String], stdin: Data? = nil, timeout: TimeInterval,
+                capture: String? = nil,
                 completion: @escaping @Sendable (Int32, Data, Data) -> Void) -> Bool {
   let process = Process()
   process.executableURL = URL(fileURLWithPath: path)
@@ -95,6 +98,15 @@ func runBounded(_ path: String, _ arguments: [String], stdin: Data? = nil, timeo
   process.standardInput = inPipe
   process.standardOutput = outPipe
   process.standardError = errorPipe
+  if let capture {
+    // Without a place for the output the command must not run at all.
+    guard let output = newPrivateFile(capture), let errors = newPrivateFile(capture + ".err") else {
+      completion(-1, Data(), Data("could not create \(capture)".utf8))
+      return true
+    }
+    process.standardOutput = output
+    process.standardError = errors
+  }
   do {
     try process.run()
   } catch {
@@ -109,13 +121,27 @@ func runBounded(_ path: String, _ arguments: [String], stdin: Data? = nil, timeo
 
   let done = DispatchSemaphore(value: 0)
   DispatchQueue.global(qos: .userInitiated).async {
-    let output = (try? outPipe.fileHandleForReading.readToEnd()) ?? Data()
-    let error = (try? errorPipe.fileHandleForReading.readToEnd()) ?? Data()
-    process.waitUntilExit()
+    var output = Data()
+    var error = Data()
+    if let capture {
+      process.waitUntilExit()
+      output = FileManager.default.contents(atPath: capture) ?? Data()
+      error = FileManager.default.contents(atPath: capture + ".err") ?? Data()
+      unlink(capture + ".err")
+    } else {
+      output = (try? outPipe.fileHandleForReading.readToEnd()) ?? Data()
+      error = (try? errorPipe.fileHandleForReading.readToEnd()) ?? Data()
+      process.waitUntilExit()
+    }
     completion(process.terminationStatus, output, error)
     done.signal()
   }
   return done.wait(timeout: .now() + timeout) == .success
+}
+
+private func newPrivateFile(_ path: String) -> FileHandle? {
+  let fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, mode_t(0o600))
+  return fd < 0 ? nil : FileHandle(fileDescriptor: fd, closeOnDealloc: true)
 }
 
 /// Whether fdesetup says the key unlocks the disk. Anything but a plain yes,
@@ -249,18 +275,23 @@ func rotateRecoveryKey(_ theSettings: NSDictionary, filepath: String, timeout: T
   let inputPlist = try PropertyListSerialization.data(fromPropertyList: theSettings,
                                                       format: .xml, options: 0)
 
+  let pending = "\(filepath).pending-\(UUID().uuidString)"
   let finished = runBounded("/usr/bin/fdesetup", ["changerecovery", "-personal", "-outputplist", "-inputplist"],
-                            stdin: inputPlist, timeout: timeout) { status, outputData, errorData in
+                            stdin: inputPlist, timeout: timeout, capture: pending) { status, outputData, errorData in
     if status != 0 {
+      if outputData.isEmpty { unlink(pending) }
       cryptLog("Error: fdesetup terminated with a NON-Zero exit status: %{public}@", log: filevaultLog, type: .error, String(describing: status))
       cryptLog("fdesetup Standard Error: %{public}@", log: filevaultLog, type: .error, String(data: errorData, encoding: .utf8) ?? "")
       return
     }
     if outputData.isEmpty {
+      unlink(pending)
       cryptLog("Error: Found nothing in output data", log: filevaultLog, type: .error)
       return
     }
+    // When neither place takes the key the pending file stays, to be claimed later.
     if (try? handleFileVaultOutput(outputData: outputData, filepath: filepath)) == true {
+      unlink(pending)
       onKept()
     }
   }
@@ -336,6 +367,36 @@ private func writeKeyPlist(_ values: [String: Any], to path: String) throws {
   let data = try PropertyListSerialization.data(fromPropertyList: values, format: .xml, options: 0)
   try data.write(to: URL(fileURLWithPath: path), options: .atomic)
   try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+}
+
+/// Takes over fdesetup output that no process stayed to store: it becomes the
+/// output file, marked with the time fdesetup wrote it. A file still being
+/// written does not parse and is left for later.
+func claimPendingKeys(outputPath: String, owner: uid_t = 0) {
+  let url = URL(fileURLWithPath: outputPath)
+  let directory = url.deletingLastPathComponent()
+  let prefix = url.lastPathComponent + ".pending-"
+  let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+  let pending = names.filter { $0.hasPrefix(prefix) && !$0.hasSuffix(".err") }.compactMap { name -> (String, Date)? in
+    let path = directory.appendingPathComponent(name).path
+    let written = try? FileManager.default.attributesOfItem(atPath: path)[.modificationDate] as? Date
+    return written.map { (path, $0) }
+  }
+  for (path, written) in pending.sorted(by: { $0.1 < $1.1 }) {
+    guard readKeyFile(atPath: path, owner: owner) != nil,
+          let data = FileManager.default.contents(atPath: path),
+          var values = (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any]
+    else { continue }
+    if FileManager.default.fileExists(atPath: outputPath), !setAsideKeyFile(outputPath) { return }
+    values[refusedAtField] = written.timeIntervalSince1970
+    do {
+      try writeKeyPlist(values, to: outputPath)
+      try FileManager.default.removeItem(atPath: path)
+      cryptLog("Recovered a new key from %{public}@", log: filevaultLog, type: .default, path)
+    } catch {
+      cryptLog("Could not move %{public}@ into place: %{public}@", log: filevaultLog, type: .error, path, error.localizedDescription)
+    }
+  }
 }
 
 /// Processes the output from a FileVault operation and handles the storage of recovery information

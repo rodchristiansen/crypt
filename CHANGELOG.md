@@ -24,6 +24,8 @@ once rather than twice in two languages. The Go and Bazel trees are gone.
 - Once the keychain has held a key, a key in the output file is used only if
   FileVault accepts it or the plugin wrote it after the keychain refused it. An
   older file is renamed when the keychain key is removed.
+- `fdesetup changerecovery` writes to a root-only file, so a new key survives
+  the login process ending before it finishes.
 
 ### Enhancements
 

@@ -85,4 +85,45 @@ final class StaleKeyTests: EscrowTestCase {
     prefs.values[.KeychainKeyDate] = Date(timeIntervalSinceNow: 60)
     XCTAssertEqual(presence(accepts: false), .missing)
   }
+
+  func testOutputNobodyStoredIsClaimedAndSent() async throws {
+    prefs.values[.KeychainKeyDate] = Date(timeIntervalSinceNow: -3600)
+    try writePlist("OLDER-KEY")
+    try writePlist("UNCLAIMED-KEY", path: plist + ".pending-1")
+    FileManager.default.createFile(atPath: plist + ".pending-2", contents: Data("<?xml".utf8))
+
+    _ = try await escrow(console: nil).run()
+    XCTAssertEqual(server.sent, ["UNCLAIMED-KEY"])
+    XCTAssertEqual(keys.stored, .key("UNCLAIMED-KEY"))
+    XCTAssertEqual(asideCount, 1)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: plist + ".pending-1"))
+    XCTAssertTrue(FileManager.default.fileExists(atPath: plist + ".pending-2"))
+  }
+
+  func testCapturedOutputLandsInARootOnlyFileAfterTheWaitEnds() throws {
+    let capture = plist + ".pending-x"
+    let later = expectation(description: "finished")
+    let finished = runBounded("/bin/sh", ["-c", "sleep 1; cat; ps -o pgid= -p $$ >&2"], stdin: Data("key".utf8),
+                              timeout: 0.1, capture: capture) { status, output, group in
+      XCTAssertEqual(status, 0)
+      XCTAssertEqual(output, Data("key".utf8))
+      // Its own process group, so ending the parent's group leaves it running.
+      let childGroup = Int32(String(decoding: group, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))
+      XCTAssertNotEqual(childGroup, getpgrp())
+      later.fulfill()
+    }
+    XCTAssertFalse(finished)
+    wait(for: [later], timeout: 10)
+    XCTAssertEqual(FileManager.default.contents(atPath: capture), Data("key".utf8))
+    let mode = try FileManager.default.attributesOfItem(atPath: capture)[.posixPermissions] as? Int
+    XCTAssertEqual(mode, 0o600)
+  }
+
+  func testACommandWithNowhereToWriteIsNotRun() {
+    let marker = directory.appendingPathComponent("ran").path
+    XCTAssertTrue(runBounded("/usr/bin/touch", [marker], timeout: 5, capture: "/nonexistent/out") { status, _, _ in
+      XCTAssertEqual(status, -1)
+    })
+    XCTAssertFalse(FileManager.default.fileExists(atPath: marker))
+  }
 }
