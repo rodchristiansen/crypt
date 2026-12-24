@@ -30,7 +30,8 @@ final class PluginKeyTests: EscrowTestCase {
 
   func testAKeyWaitingInTheFileCountsAsHeld() throws {
     func presence(_ found: KeyPresence) -> KeyPresence {
-      keyPresence(useKeychain: true, outputPath: plist, owner: getuid()) { found }
+      keyPresence(useKeychain: true, outputPath: plist, owner: getuid(), keychainDate: nil,
+                  accepts: { _ in false }) { found }
     }
     XCTAssertEqual(presence(.missing), .missing)
     try writePlist("OLD-KEY")
@@ -63,7 +64,7 @@ final class PluginKeyTests: EscrowTestCase {
     let kept = keepRecoveryKey(["RecoveryKey": "NEW-KEY"], key: "NEW-KEY", useKeychain: true,
                                filepath: plist) { _ in false }
     XCTAssertTrue(kept)
-    XCTAssertEqual(trustedRecoveryKey(atPath: plist, owner: getuid()), "NEW-KEY")
+    XCTAssertEqual(readKeyFile(atPath: plist, owner: getuid())?.key, "NEW-KEY")
     let mode = try FileManager.default.attributesOfItem(atPath: plist)[.posixPermissions] as? Int
     XCTAssertEqual(mode, 0o600)
 

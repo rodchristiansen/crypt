@@ -111,21 +111,21 @@ final class UnsentKeyTests: EscrowTestCase {
 
   func testTrustsOnlyAPlainFileThatOnlyItsOwnerCanWrite() throws {
     try writePlist("KEY")
-    XCTAssertEqual(trustedRecoveryKey(atPath: plist, owner: getuid()), "KEY")
-    XCTAssertNil(trustedRecoveryKey(atPath: plist, owner: getuid() + 1))
+    XCTAssertEqual(readKeyFile(atPath: plist, owner: getuid())?.key, "KEY")
+    XCTAssertNil(readKeyFile(atPath: plist, owner: getuid() + 1)?.key)
 
     for mode in [0o620, 0o602] {
       try writePlist("KEY", mode: mode)
-      XCTAssertNil(trustedRecoveryKey(atPath: plist, owner: getuid()), String(mode, radix: 8))
+      XCTAssertNil(readKeyFile(atPath: plist, owner: getuid())?.key, String(mode, radix: 8))
     }
 
     try writePlist("KEY")
     let symlink = plist + ".symlink"
     try FileManager.default.createSymbolicLink(atPath: symlink, withDestinationPath: plist)
-    XCTAssertNil(trustedRecoveryKey(atPath: symlink, owner: getuid()))
+    XCTAssertNil(readKeyFile(atPath: symlink, owner: getuid())?.key)
     try FileManager.default.linkItem(atPath: plist, toPath: plist + ".hardlink")
-    XCTAssertNil(trustedRecoveryKey(atPath: plist, owner: getuid()))
-    XCTAssertNil(trustedRecoveryKey(atPath: directory.path, owner: getuid()))
+    XCTAssertNil(readKeyFile(atPath: plist, owner: getuid())?.key)
+    XCTAssertNil(readKeyFile(atPath: directory.path, owner: getuid())?.key)
   }
 
   private func assertFails(file: StaticString = #filePath, line: UInt = #line) async {

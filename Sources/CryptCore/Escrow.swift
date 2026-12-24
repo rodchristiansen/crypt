@@ -64,10 +64,11 @@ public struct Escrow: Sendable {
       cryptLog(.info, escrowLog, "Configured to read the recovery key from the keychain")
       switch keys.lookup() {
       case let .key(key):
+        _ = noteKeychainHeld()
         data = try buildCryptData()
         data.recoveryKey = key
       case .missing:
-        guard let key = try unsentKey(at: outputPath) else { return nothingToEscrow() }
+        guard let key = unsentKey(at: outputPath) else { return nothingToEscrow() }
         data = try buildCryptData()
         data.recoveryKey = key
         // The interval describes keychain keys; this one has not been sent from here.
@@ -133,20 +134,31 @@ public struct Escrow: Sendable {
 
   // MARK: - A key left in a file
 
-  /// The key an older version left in its output file, when it is safe to use.
-  func unsentKey(at path: String) throws -> String? {
-    guard let key = trustedRecoveryKey(atPath: path, owner: keyFileOwner) else { return nil }
-    // Validation is unreliable at the login window, so only judge the key with a user logged in.
-    if consoleUser() != nil, (try? validate(recoveryKey: key)) == false, fileVaultIsOn() {
-      let aside = "\(path).invalid-\(Int(Date().timeIntervalSince1970))"
-      cryptLog(.warning, escrowLog, "The key in \(path) no longer unlocks the disk, keeping it as \(aside)")
-      if rename(path, aside) != 0 {
-        cryptLog(.error, escrowLog, "Could not rename \(path)")
-      }
+  /// A key waiting in the output file, when it is safe to send and adopt.
+  func unsentKey(at path: String) -> String? {
+    guard let file = readKeyFile(atPath: path, owner: keyFileOwner) else { return nil }
+    let current = file.isCurrent(keychainDate: settings.get(.KeychainKeyDate) as? Date)
+    let verdict = current && consoleUser() == nil ? nil : try? validate(recoveryKey: file.key)
+    // Validation is unreliable at the login window, so a no only counts with a user logged in.
+    if verdict == false, consoleUser() != nil, fileVaultIsOn() {
+      cryptLog(.warning, escrowLog, "The key in \(path) no longer unlocks the disk")
+      setAsideKeyFile(path)
+      return nil
+    }
+    // A file that may be older than a removed key needs a plain yes.
+    guard current || verdict == true else {
+      cryptLog(.info, escrowLog, "The key in \(path) may be an old one and is not confirmed, not sending it")
       return nil
     }
     cryptLog(.info, escrowLog, "The keychain holds no key, using the one in \(path)")
-    return key
+    return file.key
+  }
+
+  /// Records that the keychain has held a key, after which a file is only
+  /// believed with proof. The date is not known here, so the oldest is used.
+  func noteKeychainHeld() -> Bool {
+    if settings.get(.KeychainKeyDate) != nil { return true }
+    return settings.set(.KeychainKeyDate, Date(timeIntervalSince1970: 1))
   }
 
   /// Moves a key the server has accepted into the keychain, then removes the file.
@@ -154,17 +166,29 @@ public struct Escrow: Sendable {
     guard keys.add(key), keys.lookup() == .key(key) else {
       throw CryptError(.generalError, "the server has the key but the keychain did not keep it, \(path) is kept")
     }
+    _ = noteKeychainHeld()
     removeKeyFile(path)
   }
 
   /// A file holding the key just sent from the keychain is a spare copy. A file
   /// holding any other key is left alone.
   func removeDuplicate(of key: String, at path: String) {
-    guard let other = trustedRecoveryKey(atPath: path, owner: keyFileOwner) else { return }
+    guard let other = readKeyFile(atPath: path, owner: keyFileOwner)?.key else { return }
     if other == key {
       removeKeyFile(path)
     } else {
       cryptLog(.info, escrowLog, "\(path) holds a different key from the keychain, leaving it")
+    }
+  }
+
+  /// Clears the output file before the keychain key goes: a copy is deleted, an
+  /// older key is renamed, and a newer one the keychain refused stays to be sent.
+  private func retireKeyFile(_ path: String, removing key: String) {
+    guard let file = readKeyFile(atPath: path, owner: keyFileOwner) else { return }
+    if file.key == key {
+      removeKeyFile(path)
+    } else if !file.isCurrent(keychainDate: settings.get(.KeychainKeyDate) as? Date) {
+      setAsideKeyFile(path)
     }
   }
 
@@ -362,8 +386,10 @@ public struct Escrow: Sendable {
 
   public func removeKey(useKeychain: Bool, outputPath: String) throws {
     if useKeychain {
-      // A spare copy left in the file would be picked up again, undoing the removal.
-      if case let .key(key) = keys.lookup() { removeDuplicate(of: key, at: outputPath) }
+      // Recorded first, so a file left behind is never believed without proof.
+      guard noteKeychainHeld()
+      else { throw CryptError(.generalError, "could not record that the keychain held a key, not removing it") }
+      if case let .key(key) = keys.lookup() { retireKeyFile(outputPath, removing: key) }
       guard keys.remove()
       else { throw CryptError(.generalError, "failed to remove the recovery key from the keychain") }
       return

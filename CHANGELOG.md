@@ -21,6 +21,9 @@ once rather than twice in two languages. The Go and Bazel trees are gone.
   prompt.
 - A 401 or 403 from the server is logged as a refused check-in and retried
   after 30 minutes, growing to every 6 hours, instead of every 2 minutes.
+- Once the keychain has held a key, a key in the output file is used only if
+  FileVault accepts it or the plugin wrote it after the keychain refused it. An
+  older file is renamed when the keychain key is removed.
 
 ### Enhancements
 

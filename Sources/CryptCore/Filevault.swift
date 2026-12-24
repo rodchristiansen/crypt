@@ -118,6 +118,19 @@ func runBounded(_ path: String, _ arguments: [String], stdin: Data? = nil, timeo
   return done.wait(timeout: .now() + timeout) == .success
 }
 
+/// Whether fdesetup says the key unlocks the disk. Anything but a plain yes,
+/// including no answer in time, is false.
+func fileVaultAccepts(_ key: String, timeout: TimeInterval = 10) -> Bool {
+  guard let request = try? PropertyListSerialization.data(fromPropertyList: ["Password": key], format: .xml, options: 0)
+  else { return false }
+  let answer = ResultBox()
+  let finished = runBounded("/usr/bin/fdesetup", ["validaterecovery", "-inputplist"],
+                            stdin: request, timeout: timeout) { status, output, _ in
+    if status != -1 { answer.output = String(data: output, encoding: .utf8) }
+  }
+  return finished && answer.output?.trimmingCharacters(in: .whitespacesAndNewlines) == "true"
+}
+
 // MARK: - The login plugin's decision
 
 enum KeyPresence: Equatable {
@@ -126,12 +139,16 @@ enum KeyPresence: Equatable {
 
 /// Whether the machine holds a key. In keychain mode a key still waiting in the
 /// output file counts, and a keychain that cannot be searched is not "missing".
+/// A file that may hold a dead key counts only when FileVault accepts it, as in
+/// checkin, so that otherwise a replacement gets made.
 func keyPresence(useKeychain: Bool, outputPath: String, owner: uid_t = 0,
+                 keychainDate: Date? = getPref(key: .KeychainKeyDate) as? Date,
+                 accepts: (String) -> Bool = { fileVaultAccepts($0) },
                  keychain: () -> KeyPresence = keychainKeyPresence) -> KeyPresence {
   if !useKeychain { return checkFileExists(path: outputPath) ? .held : .missing }
   let found = keychain()
-  if found == .missing, trustedRecoveryKey(atPath: outputPath, owner: owner) != nil { return .held }
-  return found
+  guard found == .missing, let file = readKeyFile(atPath: outputPath, owner: owner) else { return found }
+  return file.isCurrent(keychainDate: keychainDate) || accepts(file.key) ? .held : .missing
 }
 
 /// Looks for the item without asking for its data, so no access list is
@@ -264,10 +281,27 @@ public func checkFileExists(path: String) -> Bool {
   }
 }
 
-/// The recovery key in a file only root could have written: a regular file with
-/// no other links, owned by root and not writable by group or others. The checks
-/// and the read use one descriptor, so the file cannot be swapped between them.
-func trustedRecoveryKey(atPath path: String, owner: uid_t = 0) -> String? {
+/// A key in a file, and when the plugin put it there because the keychain
+/// would not take it.
+struct KeyFile {
+  let key: String
+  let refusedAt: TimeInterval?
+
+  /// Whether the file may be believed without proof. It may when the keychain
+  /// never held a key, which is an upgrade, or when the plugin wrote it after
+  /// the last key the keychain took. Any other file may hold a dead key.
+  func isCurrent(keychainDate: Date?) -> Bool {
+    guard let keychainDate else { return true }
+    return refusedAt.map { $0 >= keychainDate.timeIntervalSince1970 } ?? false
+  }
+}
+
+private let refusedAtField = "KeychainRefusedAt"
+
+/// Reads a key file only root could have written: a regular file with no other
+/// links, owned by root and not writable by group or others. The checks and the
+/// read use one descriptor, so the file cannot be swapped between them.
+func readKeyFile(atPath path: String, owner: uid_t = 0) -> KeyFile? {
   let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
   if fd < 0 { return nil }
   let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
@@ -280,9 +314,28 @@ func trustedRecoveryKey(atPath path: String, owner: uid_t = 0) -> String? {
   }
   guard let data = try? handle.readToEnd(),
         let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
-        let key = (plist as? [String: Any])?["RecoveryKey"] as? String, !key.isEmpty
+        let values = plist as? [String: Any],
+        let key = values["RecoveryKey"] as? String, !key.isEmpty
   else { return nil }
-  return key
+  return KeyFile(key: key, refusedAt: (values[refusedAtField] as? NSNumber)?.doubleValue)
+}
+
+/// Renames a key file out of the way. It is never deleted.
+@discardableResult
+func setAsideKeyFile(_ path: String) -> Bool {
+  let aside = "\(path).invalid-\(Int(Date().timeIntervalSince1970))-\(UUID().uuidString.prefix(4))"
+  guard rename(path, aside) == 0 else {
+    cryptLog("Could not rename %{public}@", log: filevaultLog, type: .error, path)
+    return false
+  }
+  cryptLog("Kept %{public}@ as %{public}@", log: filevaultLog, type: .default, path, aside)
+  return true
+}
+
+private func writeKeyPlist(_ values: [String: Any], to path: String) throws {
+  let data = try PropertyListSerialization.data(fromPropertyList: values, format: .xml, options: 0)
+  try data.write(to: URL(fileURLWithPath: path), options: .atomic)
+  try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
 }
 
 /// Processes the output from a FileVault operation and handles the storage of recovery information
@@ -331,6 +384,7 @@ private func handleFileVaultOutput(outputData: Data, filepath: String) throws ->
     }
     // We should clear the LastEscrow pref value so we queue up a sync at first run of checkin.
     _ = setPref(key: .LastEscrow, value: Date(timeIntervalSince1970: 0))
+    _ = setPref(key: .KeychainKeyDate, value: Date())
     // A new key gets one attempt even while backing off from a refusal.
     _ = setPref(key: .RefusedCount, value: 0)
     return true
@@ -342,15 +396,15 @@ private func handleFileVaultOutput(outputData: Data, filepath: String) throws ->
 /// checkin finds it, sends it and moves it into the keychain.
 func keepRecoveryKey(_ output: [String: Any], key: String, useKeychain: Bool, filepath: String,
                      storeInKeychain: (String) -> Bool) -> Bool {
+  var output = output
   if useKeychain {
+    output[refusedAtField] = Date().timeIntervalSince1970
     if storeInKeychain(key) { return true }
     cryptLog("Error: Failed to sync recovery key to keychain, writing it to %{public}@ instead", log: filevaultLog, type: .error, filepath)
   }
 
   do {
-    let data = try PropertyListSerialization.data(fromPropertyList: output, format: .xml, options: 0)
-    try data.write(to: URL(fileURLWithPath: filepath), options: .atomic)
-    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: filepath)
+    try writeKeyPlist(output, to: filepath)
     cryptLog("Successfully wrote output plist to %{public}@", log: filevaultLog, type: .default, filepath)
   } catch {
     cryptLog("Error writing output plist to disk: %{public}@", log: filevaultLog, type: .error, error.localizedDescription)
