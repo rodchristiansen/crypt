@@ -10,11 +10,30 @@ import Foundation
 
 /// The check-in: work out whether the machine has a recovery key that the
 /// server has not seen recently, and send it.
-public struct Escrow {
+public struct Escrow: Sendable {
   let runner: CommandRunning
+  let keys: RecoveryKeyStoring
+  let settings: Settings
+  let send: @Sendable (CryptData) async throws -> CheckinResponse
+  let consoleUser: @Sendable () -> String?
+  /// Who must own a key file for it to be believed. Root, except in tests.
+  let keyFileOwner: uid_t
 
   public init(runner: CommandRunning = SystemCommandRunner()) {
+    self.init(runner: runner, keys: SystemKeyStore(), settings: .live,
+              send: { try await Escrow.post($0) },
+              consoleUser: { DeviceInfo.consoleUser }, keyFileOwner: 0)
+  }
+
+  init(runner: CommandRunning, keys: RecoveryKeyStoring, settings: Settings,
+       send: @escaping @Sendable (CryptData) async throws -> CheckinResponse,
+       consoleUser: @escaping @Sendable () -> String?, keyFileOwner: uid_t) {
     self.runner = runner
+    self.keys = keys
+    self.settings = settings
+    self.send = send
+    self.consoleUser = consoleUser
+    self.keyFileOwner = keyFileOwner
   }
 
   // MARK: - Entry point
@@ -22,15 +41,15 @@ public struct Escrow {
   /// Runs one check-in. Returns whether a key was actually escrowed.
   @discardableResult
   public func run() async throws -> Bool {
-    if prefBool(.ManageAuthMechs) {
+    if settings.bool(.ManageAuthMechs) {
       try AuthMechs.ensure(runner: runner)
     }
 
-    let useKeychain = prefBool(.StoreRecoveryKeyInKeychain)
-    let removePlist = prefBool(.RemovePlist)
-    let outputPath = prefString(.OutputPath)
-    let rotateUsedKey = prefBool(.RotateUsedKey)
-    let validateKey = prefBool(.ValidateKey)
+    let useKeychain = settings.bool(.StoreRecoveryKeyInKeychain)
+    let removePlist = settings.bool(.RemovePlist)
+    let outputPath = settings.string(.OutputPath)
+    let rotateUsedKey = settings.bool(.RotateUsedKey)
+    let validateKey = settings.bool(.ValidateKey)
 
     try Task.checkCancellation()
     if rotateUsedKey && validateKey && !removePlist {
@@ -38,14 +57,42 @@ public struct Escrow {
       try rotateInvalidKey(outputPath: outputPath, useKeychain: useKeychain)
     }
 
-    guard var data = try loadCryptData(useKeychain: useKeychain, outputPath: outputPath) else {
-      cryptLog(.info, escrowLog, "No recovery key is held on this machine, nothing to escrow")
-      return false
+    var data: CryptData
+    var fromKeyFile = false
+    if useKeychain {
+      cryptLog(.info, escrowLog, "Configured to read the recovery key from the keychain")
+      switch keys.lookup() {
+      case let .key(key):
+        data = try buildCryptData()
+        data.recoveryKey = key
+      case .missing:
+        guard let key = try unsentKey(at: outputPath) else { return nothingToEscrow() }
+        data = try buildCryptData()
+        data.recoveryKey = key
+        // The interval describes keychain keys; this one has not been sent from here.
+        data.lastRun = nil
+        fromKeyFile = true
+      case .unavailable:
+        cryptLog(.error, escrowLog, "The keychain could not be read, leaving every copy of the key alone")
+        return false
+      }
+    } else {
+      guard let stored = try loadCryptData(useKeychain: false, outputPath: outputPath) else {
+        return nothingToEscrow()
+      }
+      data = stored
     }
 
     guard escrowRequired(lastRun: data.lastRun) else { return false }
 
     let response = try await sendKey(data)
+    if fromKeyFile {
+      // Before any cancellation check or rotation: the file goes only once the
+      // keychain has the key.
+      try adopt(data.recoveryKey, from: outputPath)
+    } else if useKeychain {
+      removeDuplicate(of: data.recoveryKey, at: outputPath)
+    }
     try Task.checkCancellation()
     let keyRotated = try handleServerRotation(response,
                                               useKeychain: useKeychain,
@@ -53,7 +100,7 @@ public struct Escrow {
 
     if useKeychain {
       if !keyRotated {
-        _ = setPref(key: .LastEscrow, value: Date())
+        _ = settings.set(.LastEscrow, Date())
       }
       return true
     }
@@ -71,16 +118,69 @@ public struct Escrow {
     return true
   }
 
+  private func nothingToEscrow() -> Bool {
+    cryptLog(.info, escrowLog, "No recovery key is held on this machine, nothing to escrow")
+    return false
+  }
+
+  // MARK: - A key left in a file
+
+  /// The key an older version left in its output file, when it is safe to use.
+  func unsentKey(at path: String) throws -> String? {
+    guard let key = trustedRecoveryKey(atPath: path, owner: keyFileOwner) else { return nil }
+    // Validation is unreliable at the login window, so only judge the key with a user logged in.
+    if consoleUser() != nil, (try? validate(recoveryKey: key)) == false, fileVaultIsOn() {
+      let aside = "\(path).invalid-\(Int(Date().timeIntervalSince1970))"
+      cryptLog(.warning, escrowLog, "The key in \(path) no longer unlocks the disk, keeping it as \(aside)")
+      if rename(path, aside) != 0 {
+        cryptLog(.error, escrowLog, "Could not rename \(path)")
+      }
+      return nil
+    }
+    cryptLog(.info, escrowLog, "The keychain holds no key, using the one in \(path)")
+    return key
+  }
+
+  /// Moves a key the server has accepted into the keychain, then removes the file.
+  func adopt(_ key: String, from path: String) throws {
+    guard keys.add(key), keys.lookup() == .key(key) else {
+      throw CryptError(.generalError, "the server has the key but the keychain did not keep it, \(path) is kept")
+    }
+    removeKeyFile(path)
+  }
+
+  /// A file holding the key just sent from the keychain is a spare copy. A file
+  /// holding any other key is left alone.
+  func removeDuplicate(of key: String, at path: String) {
+    guard let other = trustedRecoveryKey(atPath: path, owner: keyFileOwner) else { return }
+    if other == key {
+      removeKeyFile(path)
+    } else {
+      cryptLog(.info, escrowLog, "\(path) holds a different key from the keychain, leaving it")
+    }
+  }
+
+  private func removeKeyFile(_ path: String) {
+    do {
+      try FileManager.default.removeItem(atPath: path)
+      cryptLog(.info, escrowLog, "Removed \(path), the keychain holds the key")
+    } catch {
+      cryptLog(.error, escrowLog, "Could not remove \(path): \(error.localizedDescription)")
+    }
+  }
+
+  func fileVaultIsOn() -> Bool {
+    guard let status = try? runner.check("/usr/bin/fdesetup", ["status"]) else { return false }
+    return status.contains("FileVault is On.") && !status.contains("Decryption in progress")
+  }
+
   // MARK: - Gathering the key
 
   /// Builds the record to escrow, either from the keychain plus live system
   /// information, or from the plist fdesetup wrote.
   public func loadCryptData(useKeychain: Bool, outputPath: String) throws -> CryptData? {
     if useKeychain {
-      cryptLog(.info, escrowLog, "Configured to read the recovery key from the keychain")
-      guard let key = getPasswordFromKeychain(label: recoveryKeyLabel), !key.isEmpty else {
-        return nil
-      }
+      guard case let .key(key) = keys.lookup() else { return nil }
       var data = try buildCryptData()
       data.recoveryKey = key
       return data
@@ -97,13 +197,13 @@ public struct Escrow {
     data.serialNumber = DeviceInfo.serialNumber
     data.hardwareUUID = DeviceInfo.hardwareUUID
 
-    var user = DeviceInfo.consoleUser ?? ""
+    var user = consoleUser() ?? ""
     if user.isEmpty || DeviceInfo.neverEnabledUsers.contains(user) {
       user = try enabledUser()
     }
     data.enabledUser = user
 
-    let lastEscrow = prefDate(.LastEscrow)
+    let lastEscrow = settings.date(.LastEscrow)
     if lastEscrow.timeIntervalSince1970 > 0 {
       data.lastRun = lastEscrow
     }
@@ -112,7 +212,7 @@ public struct Escrow {
 
   /// The first FileVault-enabled user that is not on the skip list.
   public func enabledUser() throws -> String {
-    let skip = Set(prefArray(.SkipUsers)).union(DeviceInfo.neverEnabledUsers)
+    let skip = Set(settings.array(.SkipUsers)).union(DeviceInfo.neverEnabledUsers)
     let listed = try runner.check("/usr/bin/fdesetup", ["list"])
     for line in listed.split(separator: "\n") {
       let user = line.split(separator: ",").first.map(String.init)?
@@ -127,10 +227,10 @@ public struct Escrow {
   /// Whether enough time has passed since the last successful escrow.
   func escrowRequired(lastRun: Date?, now: Date = Date()) -> Bool {
     guard let lastRun, lastRun.timeIntervalSince1970 > 0 else { return true }
-    let interval = TimeInterval(prefInt(.KeyEscrowInterval)) * 3600
+    let interval = TimeInterval(settings.int(.KeyEscrowInterval)) * 3600
     guard now.timeIntervalSince(lastRun) < interval else { return true }
     cryptLog(.info, escrowLog,
-             "The key was escrowed less than \(prefInt(.KeyEscrowInterval)) hour(s) ago, skipping")
+             "The key was escrowed less than \(settings.int(.KeyEscrowInterval)) hour(s) ago, skipping")
     return false
   }
 
@@ -138,10 +238,13 @@ public struct Escrow {
 
   func sendKey(_ data: CryptData) async throws -> CheckinResponse {
     cryptLog(.info, escrowLog, "Attempting to escrow the recovery key")
-    let client = ServerClient(configuration: try ServerConfiguration.fromPreferences())
-    let response = try await client.escrow(data)
+    let response = try await send(data)
     cryptLog(.info, escrowLog, "Key escrow successful")
     return response
+  }
+
+  static func post(_ data: CryptData) async throws -> CheckinResponse {
+    try await ServerClient(configuration: try ServerConfiguration.fromPreferences()).escrow(data)
   }
 
   // MARK: - Rotation
@@ -151,7 +254,7 @@ public struct Escrow {
   func handleServerRotation(_ response: CheckinResponse,
                             useKeychain: Bool,
                             outputPath: String) throws -> Bool {
-    guard prefBool(.RotateUsedKey), !prefBool(.RemovePlist) else { return false }
+    guard settings.bool(.RotateUsedKey), !settings.bool(.RemovePlist) else { return false }
     if !useKeychain, !FileManager.default.fileExists(atPath: outputPath) { return false }
 
     var rotated = false
@@ -169,9 +272,9 @@ public struct Escrow {
   func rotateInvalidKey(outputPath: String, useKeychain: Bool) throws {
     // A machine sitting at the login window has no console user; validating
     // there produced spurious failures (grahamgilbert/crypt#68).
-    guard DeviceInfo.consoleUser != nil else { return }
+    guard consoleUser() != nil else { return }
 
-    guard !useKeychain || getPasswordFromKeychain(label: recoveryKeyLabel) != nil else { return }
+    if useKeychain, case .key = keys.lookup() {} else if useKeychain { return }
     if !useKeychain, !FileManager.default.fileExists(atPath: outputPath) { return }
 
     guard let key = try recoveryKey(useKeychain: useKeychain, outputPath: outputPath) else { return }
@@ -199,7 +302,7 @@ public struct Escrow {
 
   public func recoveryKey(useKeychain: Bool, outputPath: String) throws -> String? {
     if useKeychain {
-      guard let key = getPasswordFromKeychain(label: recoveryKeyLabel), !key.isEmpty else {
+      guard case let .key(key) = keys.lookup() else {
         throw CryptError(.noRecoveryKey, "the recovery key is not in the keychain")
       }
       return key
@@ -209,8 +312,9 @@ public struct Escrow {
 
   public func removeKey(useKeychain: Bool, outputPath: String) throws {
     if useKeychain {
-      guard let keychain = getSecKeychain(path: systemKeychainPath),
-            deletePasswordByLabel(inKeychain: keychain, withLabel: recoveryKeyLabel)
+      // A spare copy left in the file would be picked up again, undoing the removal.
+      if case let .key(key) = keys.lookup() { removeDuplicate(of: key, at: outputPath) }
+      guard keys.remove()
       else { throw CryptError(.generalError, "failed to remove the recovery key from the keychain") }
       return
     }
@@ -223,7 +327,7 @@ public struct Escrow {
   /// needs a new key can be told to log the user out or show a notification.
   func runPostRunCommand(outputPath: String) throws {
     let command: String
-    switch getPref(key: .PostRunCommand) {
+    switch settings.get(.PostRunCommand) {
     case let text as String: command = text
     case let parts as [String]: command = parts.joined(separator: " ")
     default: return

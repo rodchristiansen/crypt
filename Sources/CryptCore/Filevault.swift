@@ -203,6 +203,27 @@ public func checkFileExists(path: String) -> Bool {
   }
 }
 
+/// The recovery key in a file only root could have written: a regular file with
+/// no other links, owned by root and not writable by group or others. The checks
+/// and the read use one descriptor, so the file cannot be swapped between them.
+func trustedRecoveryKey(atPath path: String, owner: uid_t = 0) -> String? {
+  let fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+  if fd < 0 { return nil }
+  let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+  var info = stat()
+  guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_nlink == 1,
+        info.st_uid == owner, info.st_mode & (S_IWGRP | S_IWOTH) == 0, info.st_size < 1_048_576
+  else {
+    cryptLog("Ignoring %{public}@: not a plain file that only root can write", log: filevaultLog, type: .error, path)
+    return nil
+  }
+  guard let data = try? handle.readToEnd(),
+        let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
+        let key = (plist as? [String: Any])?["RecoveryKey"] as? String, !key.isEmpty
+  else { return nil }
+  return key
+}
+
 public func hasRecoveryKey(path: String, useKeychain: Bool) -> Bool {
   if !useKeychain {
     return checkFileExists(path: path)
@@ -258,13 +279,8 @@ private func handleFileVaultOutput(outputData: Data, filepath: String) throws ->
 
   // check if we are using the keychain if not we'll write it the the output file
   if getPref(key: .StoreRecoveryKeyInKeychain) as! Bool {
-    var read_apps = recoveryKeyReaders(configured: getPref(key: .AppsAllowedToReadKey) as! [String])
-    var change_apps = getPref(key: .AppsAllowedToChangeKey) as! [String]
-    // we need to append empty strings into the arrays which will add the Authorization Framwork paths into lists so we can read and write the key later on.
-    read_apps.append("")
-    change_apps.append("")
-    let invisible = getPref(key: .InvisibleInKeychain) as! Bool
-    guard syncRecoveryKeyToKeychain(label: recoveryKeyLabel, recoveryKey: recoveryKey, keychain: systemKeychainPath, apps: read_apps, owners: change_apps, makeInvisible: invisible) else {
+    let acl = recoveryKeyACL()
+    guard syncRecoveryKeyToKeychain(label: recoveryKeyLabel, recoveryKey: recoveryKey, keychain: systemKeychainPath, apps: acl.readers, owners: acl.owners, makeInvisible: acl.invisible) else {
       cryptLog("Error: Failed to sync recovery key to keychain.", log: filevaultLog, type: .error)
       return false
     }

@@ -7,6 +7,11 @@ Go into a SwiftPM executable that shares the `CryptCore` sources with the
 authorization plugin, so the keychain, preference and FileVault handling exists
 once rather than twice in two languages. The Go and Bazel trees are gone.
 
+### Fixes
+- In keychain mode, a recovery key that an older version left in its output
+  file is sent when the keychain holds none. The file is removed only after the
+  server has accepted the key and it has been stored and read back.
+
 ### Enhancements
 
 - The package no longer asks for a restart, so a software manager can install
