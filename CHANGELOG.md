@@ -19,6 +19,8 @@ once rather than twice in two languages. The Go and Bazel trees are gone.
 - `PostRunCommand` runs only after a key has been removed.
 - The login plugin waits a limited time for `fdesetup` and shows no keychain
   prompt.
+- A 401 or 403 from the server is logged as a refused check-in and retried
+  after 30 minutes, growing to every 6 hours, instead of every 2 minutes.
 
 ### Enhancements
 

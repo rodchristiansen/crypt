@@ -331,6 +331,8 @@ private func handleFileVaultOutput(outputData: Data, filepath: String) throws ->
     }
     // We should clear the LastEscrow pref value so we queue up a sync at first run of checkin.
     _ = setPref(key: .LastEscrow, value: Date(timeIntervalSince1970: 0))
+    // A new key gets one attempt even while backing off from a refusal.
+    _ = setPref(key: .RefusedCount, value: 0)
     return true
   }
 }

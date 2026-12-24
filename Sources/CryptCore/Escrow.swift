@@ -84,9 +84,16 @@ public struct Escrow: Sendable {
       data = stored
     }
 
-    guard escrowRequired(lastRun: data.lastRun) else { return false }
+    guard escrowRequired(lastRun: data.lastRun), !backingOff() else { return false }
 
-    let response = try await sendKey(data)
+    let response: CheckinResponse
+    do {
+      response = try await sendKey(data)
+    } catch let refusal as ServerRefused {
+      let minutes = Int(recordRefusal() / 60)
+      throw CryptError(.escrowFailed, "\(refusal). Next attempt in \(minutes) minutes")
+    }
+    if settings.int(.RefusedCount) > 0 { _ = settings.set(.RefusedCount, 0) }
     if fromKeyFile {
       // Before any cancellation check or rotation: the file goes only once the
       // keychain has the key.
@@ -233,6 +240,36 @@ public struct Escrow: Sendable {
     cryptLog(.info, escrowLog,
              "The key was escrowed less than \(settings.int(.KeyEscrowInterval)) hour(s) ago, skipping")
     return false
+  }
+
+  // MARK: - Refusals
+
+  /// Waits after a first, second, third... refusal, in seconds. The last repeats.
+  static let refusalDelays: [TimeInterval] = [1800, 3600, 7200, 14400, 21600]
+
+  /// What an administrator changes to fix a refusal. Says whether there is an
+  /// APIKey, never what it is.
+  private var refusalSetup: String {
+    let apiKey = settings.string(.APIKey).isEmpty ? "without" : "with"
+    return "\(settings.string(.ServerURL)) \(settings.string(.APIKeyHeader)) \(apiKey) APIKey"
+  }
+
+  func backingOff(now: Date = Date()) -> Bool {
+    guard settings.int(.RefusedCount) > 0, settings.string(.RefusedSetup) == refusalSetup else { return false }
+    let remaining = settings.date(.RefusedUntil).timeIntervalSince(now)
+    // A wait longer than any we set means the clock moved.
+    guard remaining > 0, remaining <= Self.refusalDelays[Self.refusalDelays.count - 1] else { return false }
+    cryptLog(.debug, escrowLog, "The server refused the last check-in, waiting before the next")
+    return true
+  }
+
+  private func recordRefusal(now: Date = Date()) -> TimeInterval {
+    let count = settings.string(.RefusedSetup) == refusalSetup ? max(settings.int(.RefusedCount), 0) : 0
+    let delay = Self.refusalDelays[min(count, Self.refusalDelays.count - 1)]
+    _ = settings.set(.RefusedCount, count + 1)
+    _ = settings.set(.RefusedSetup, refusalSetup)
+    _ = settings.set(.RefusedUntil, now.addingTimeInterval(delay))
+    return delay
   }
 
   // MARK: - Sending

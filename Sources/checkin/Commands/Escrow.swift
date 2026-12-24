@@ -21,6 +21,7 @@ struct Escrow: AsyncParsableCommand {
     do {
       if force {
         _ = setPref(key: .LastEscrow, value: Date(timeIntervalSince1970: 0))
+        _ = setPref(key: .RefusedCount, value: 0)
       }
       let escrowed = try await CryptCore.Escrow().run()
       if !escrowed {

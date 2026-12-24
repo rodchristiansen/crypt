@@ -75,6 +75,15 @@ public struct ServerConfiguration: Sendable {
   }
 }
 
+/// The server turned the client away. Asking again at once cannot help, and
+/// the reply body is dropped in case it repeats what was sent.
+struct ServerRefused: Error, CustomStringConvertible {
+  let status: Int
+  var description: String {
+    "The server refused the check-in (HTTP \(status)), APIKey may be missing or wrong"
+  }
+}
+
 /// Posts recovery keys to the Crypt server over URLSession. This replaces the
 /// previous approach of writing a curl configuration file and shelling out to
 /// /usr/bin/curl, so timeouts, retries and client certificates are handled in
@@ -124,11 +133,16 @@ public struct ServerClient: Sendable {
         guard let http = response as? HTTPURLResponse else {
           throw CryptError(.escrowFailed, "server did not return an HTTP response")
         }
+        if http.statusCode == 401 || http.statusCode == 403 {
+          throw ServerRefused(status: http.statusCode)
+        }
         guard (200..<300).contains(http.statusCode) else {
           let detail = String(data: data, encoding: .utf8) ?? ""
           throw CryptError(.escrowFailed, "server returned \(http.statusCode): \(detail.prefix(200))")
         }
         return data
+      } catch let refusal as ServerRefused {
+        throw refusal
       } catch {
         try Task.checkCancellation()
         lastError = error

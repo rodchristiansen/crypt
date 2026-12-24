@@ -163,6 +163,8 @@ An optional token sent with the escrow request, for a Crypt server sitting behin
 $ sudo defaults write /Library/Preferences/com.grahamgilbert.crypt APIKey -string "your-token"
 ```
 
+When the server answers 401 or 403, `checkin` logs that it was refused and waits before asking again: 30 minutes, then 1, 2 and 4 hours, then every 6 hours. A change to `ServerURL` or `APIKeyHeader`, adding or removing `APIKey`, a new recovery key or `checkin escrow --force` ends the wait. A replaced `APIKey` is picked up at the next attempt.
+
 ### LogLevel
 
 The lowest level written to the log: `DEBUG`, `INFO` (the default), `WARN` or `ERROR`.
