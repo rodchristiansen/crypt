@@ -25,9 +25,14 @@ public enum Preference: String, CaseIterable, Sendable {
   case AppsAllowedToReadKey
   case GenerateNewKey
   case InvisibleInKeychain
+  case KeychainKeyDate
   case KeychainUIPromptDescription
   case LastEscrow
+  case LastValidation
   case OutputPath
+  case RefusedCount
+  case RefusedSetup
+  case RefusedUntil
   case RemovePlist
   case RotatedKey
   case RotateUsedKey

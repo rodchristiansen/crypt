@@ -97,6 +97,8 @@ $ sudo defaults write /Library/Preferences/com.grahamgilbert.crypt SkipUsers -ar
 
 ### RemovePlist
 
+This concerns the output file only, so it matters when `StoreRecoveryKeyInKeychain` is `FALSE`. In keychain mode a missing key is generated at the next login, and keys are validated and rotated, whatever this is set to. A key an older version left in the output file is sent, moved into the keychain and the file removed.
+
 By default, the plist with the FileVault Key will be removed once it has been escrowed. In a future version of Crypt, there will be the possibility of verifying the escrowed key with the client. In preparation for this feature, you can now choose to leave the key on disk.
 
 ```bash
@@ -115,7 +117,7 @@ For macOS 10.15 and above, you may want to use the `ROTATE_VIEWED_SECRETS` key i
 
 ### ValidateKey
 
-Crypt can validate the recovery key if it is stored on disk. If the key fails validation, the plist is removed so it can be regenerated on next login. This is set to `TRUE` by default.
+Crypt validates the recovery key it holds when a check-in is due, at most once per `KeyEscrowInterval`. If the key fails validation it is removed so it can be regenerated on next login. This is set to `TRUE` by default.
 
 ```bash
 $ sudo defaults write /Library/Preferences/com.grahamgilbert.crypt ValidateKey -bool FALSE
@@ -161,6 +163,8 @@ An optional token sent with the escrow request, for a Crypt server sitting behin
 $ sudo defaults write /Library/Preferences/com.grahamgilbert.crypt APIKey -string "your-token"
 ```
 
+When the server answers 401 or 403, `checkin` logs that it was refused and waits before asking again: 30 minutes, then 1, 2 and 4 hours, then every 6 hours. A change to `ServerURL` or `APIKeyHeader`, adding or removing `APIKey`, a new recovery key or `checkin escrow --force` ends the wait. A replaced `APIKey` is picked up at the next attempt.
+
 ### LogLevel
 
 The lowest level written to the log: `DEBUG`, `INFO` (the default), `WARN` or `ERROR`.
@@ -171,7 +175,7 @@ $ sudo defaults write /Library/Preferences/com.grahamgilbert.crypt LogLevel -str
 
 ### PostRunCommand
 
-This is a command that is run after Crypt has detected an error condition with a stored key that cannot be resolved silently - either it has failed validation or the server has instructed the client to rotate the key. These cannot be resolved silently on APFS volumes, so the user will need to log in again. If you have a tool that can enforce a logout or a reboot, you can run it here. This preference can either be a string if your command has no spaces, or an array if there are spaces in the command.
+A command run after Crypt removes a key, because it failed validation or the server asked for a rotation. A new key needs the user to log in again, so use this to prompt a logout or reboot if you have a tool that can. Give one program as a string, its full path, and it is passed the output path. Give a program with arguments as an array, and it gets exactly those arguments. No shell is involved. The command is started and left to run: `checkin` does not wait for it, and its failure changes nothing.
 
 ### AppsAllowedToChangeKey
 

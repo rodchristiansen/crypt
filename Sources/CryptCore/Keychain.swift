@@ -227,6 +227,23 @@ func getSecKeychain(path: String) -> SecKeychain? {
 
 }
 
+/// The applications allowed to read and to change the recovery-key item. The
+/// empty entry is the calling executable.
+func recoveryKeyACL() -> (readers: [String], owners: [String], invisible: Bool) {
+  (recoveryKeyReaders(configured: getPref(key: .AppsAllowedToReadKey) as? [String] ?? [legacyCheckinPath]) + [""],
+   (getPref(key: .AppsAllowedToChangeKey) as? [String] ?? []) + [""],
+   (getPref(key: .InvisibleInKeychain) as? NSNumber)?.boolValue ?? false)
+}
+
+/// Adds the recovery key to the System keychain, failing if one is already there.
+func addRecoveryKeyToSystemKeychain(_ key: String) -> Bool {
+  let acl = recoveryKeyACL()
+  let description = getPref(key: .KeychainUIPromptDescription) as? String ?? "Crypt FileVault Recovery Key"
+  let access = createSecAccessWithAppACLAndOwner(aclOwnerApps: acl.owners, appsWithAccess: acl.readers, aclDescription: description)
+  return addStringToKeychain(stringToAdd: key, withLabel: recoveryKeyLabel, keychain: systemKeychainPath,
+                             isInvisible: acl.invisible, withAccess: access)
+}
+
 /// Synchronizes a recovery key to the specified keychain with optional configurations for visibility and access control.
 ///
 /// This function interacts with the macOS Keychain to add or update a recovery key, ensuring that the caller is also

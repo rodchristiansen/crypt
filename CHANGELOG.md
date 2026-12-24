@@ -7,6 +7,31 @@ Go into a SwiftPM executable that shares the `CryptCore` sources with the
 authorization plugin, so the keychain, preference and FileVault handling exists
 once rather than twice in two languages. The Go and Bazel trees are gone.
 
+### Fixes
+- In keychain mode, a recovery key that an older version left in its output
+  file is sent when the keychain holds none. The file is removed only after the
+  server has accepted the key and it has been stored and read back.
+- When the keychain refuses a newly generated key, the key is written to the
+  output file and sent from there instead of being lost.
+- `RemovePlist` only concerns the output file. In keychain mode it no longer
+  turns off key validation, server-requested rotation, or the generation of a
+  missing key at login.
+- `PostRunCommand` runs only after a key has been removed.
+- The login plugin waits a limited time for `fdesetup` and shows no keychain
+  prompt.
+- A 401 or 403 from the server is logged as a refused check-in and retried
+  after 30 minutes, growing to every 6 hours, instead of every 2 minutes.
+- Once the keychain has held a key, a key in the output file is used only if
+  FileVault accepts it or the plugin wrote it after the keychain refused it. An
+  older file is renamed when the keychain key is removed.
+- `fdesetup changerecovery` writes to a root-only file, so a new key survives
+  the login process ending before it finishes.
+- `PostRunCommand` takes a program and its arguments as an array, runs without
+  a shell, and is left running on its own, so it cannot fail or delay the
+  check-in.
+- Keys are validated only when a check-in is due, at most once per
+  `KeyEscrowInterval`.
+
 ### Enhancements
 
 - The package no longer asks for a restart, so a software manager can install
