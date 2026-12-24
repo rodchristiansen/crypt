@@ -52,7 +52,8 @@ public struct Escrow: Sendable {
     let validateKey = settings.bool(.ValidateKey)
 
     try Task.checkCancellation()
-    if rotateUsedKey && validateKey && !removePlist {
+    // RemovePlist is about the output file; a keychain key is checked either way.
+    if rotateUsedKey && validateKey && (useKeychain || !removePlist) {
       cryptLog(.info, escrowLog, "Checking that the current key is valid")
       try rotateInvalidKey(outputPath: outputPath, useKeychain: useKeychain)
     }
@@ -254,7 +255,7 @@ public struct Escrow: Sendable {
   func handleServerRotation(_ response: CheckinResponse,
                             useKeychain: Bool,
                             outputPath: String) throws -> Bool {
-    guard settings.bool(.RotateUsedKey), !settings.bool(.RemovePlist) else { return false }
+    guard settings.bool(.RotateUsedKey), useKeychain || !settings.bool(.RemovePlist) else { return false }
     if !useKeychain, !FileManager.default.fileExists(atPath: outputPath) { return false }
 
     var rotated = false
@@ -262,8 +263,8 @@ public struct Escrow: Sendable {
       cryptLog(.info, escrowLog, "The server asked for a key rotation, removing the used key")
       try removeKey(useKeychain: useKeychain, outputPath: outputPath)
       rotated = true
+      try runPostRunCommand(useKeychain: useKeychain, outputPath: outputPath)
     }
-    try runPostRunCommand(outputPath: outputPath)
     return rotated
   }
 
@@ -274,16 +275,28 @@ public struct Escrow: Sendable {
     // there produced spurious failures (grahamgilbert/crypt#68).
     guard consoleUser() != nil else { return }
 
-    if useKeychain, case .key = keys.lookup() {} else if useKeychain { return }
+    // A keychain key is only judged once the server has it, so removing it
+    // never loses the only copy.
+    if useKeychain {
+      guard case .key = keys.lookup(), settings.date(.LastEscrow).timeIntervalSince1970 > 0 else { return }
+    }
     if !useKeychain, !FileManager.default.fileExists(atPath: outputPath) { return }
 
     guard let key = try recoveryKey(useKeychain: useKeychain, outputPath: outputPath) else { return }
-    if try validate(recoveryKey: key) { return }
+    // A check that cannot be made, or that means nothing while FileVault is not
+    // fully on, must not cost the key or stop the check-in.
+    do {
+      if try validate(recoveryKey: key) { return }
+    } catch {
+      cryptLog(.warning, escrowLog, "\(error)")
+      return
+    }
+    guard fileVaultIsOn() else { return }
     try Task.checkCancellation()
 
     cryptLog(.warning, escrowLog, "The recovery key we hold is not valid, removing it")
     try removeKey(useKeychain: useKeychain, outputPath: outputPath)
-    try runPostRunCommand(outputPath: outputPath)
+    try runPostRunCommand(useKeychain: useKeychain, outputPath: outputPath)
     throw CryptError(.keyInvalid, "removed an invalid recovery key")
   }
 
@@ -325,7 +338,7 @@ public struct Escrow: Sendable {
 
   /// Runs the administrator's command once the key has gone, so a machine that
   /// needs a new key can be told to log the user out or show a notification.
-  func runPostRunCommand(outputPath: String) throws {
+  func runPostRunCommand(useKeychain: Bool, outputPath: String) throws {
     let command: String
     switch settings.get(.PostRunCommand) {
     case let text as String: command = text
@@ -333,7 +346,7 @@ public struct Escrow: Sendable {
     default: return
     }
     guard !command.isEmpty else { return }
-    guard !FileManager.default.fileExists(atPath: outputPath) else { return }
+    guard useKeychain || !FileManager.default.fileExists(atPath: outputPath) else { return }
 
     cryptLog(.info, escrowLog, "Running the post-run command")
     _ = try runner.check(command, [outputPath])

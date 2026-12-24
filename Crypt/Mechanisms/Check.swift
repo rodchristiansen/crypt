@@ -26,6 +26,12 @@ class Check: Crypt {
   @objc func run() {
     cryptLog("Starting run of Crypt.Check...", log: checkLog, type: .default)
 
+    // Nothing here may put a keychain dialog on the login window.
+    var interactionAllowed = DarwinBoolean(false)
+    SecKeychainGetUserInteractionAllowed(&interactionAllowed)
+    SecKeychainSetUserInteractionAllowed(false)
+    defer { SecKeychainSetUserInteractionAllowed(interactionAllowed.boolValue) }
+
     // check for ServerUrl
     let serverURL = (getPref(key: .ServerURL) as? NSString) ?? nil
 
@@ -37,10 +43,13 @@ class Check: Crypt {
     // check for SkipUsers Preference
     let skipUsers: Bool = getSkipUsers(username: username as String)
     // Get status on encryption.
-    let fdestatus = getFVEnabled()
+    guard let fdestatus = fileVaultStatus() else {
+      allowLogin()
+      return
+    }
     let fvEnabled: Bool = fdestatus.encrypted
     let decrypting: Bool = fdestatus.decrypting
-    let filepath = getPref(key: .OutputPath) as! String
+    let filepath = prefString(.OutputPath)
     cryptLog("OutPutPlist Preferences is set to %{public}@", log: checkLog, type: .default, String(describing: filepath))
 
     if decrypting {
@@ -54,40 +63,30 @@ class Check: Crypt {
       // FileVault is enabled, checks for things to do if FileVault is enabled should be done here.
 
       // Check for RotateUsedKey Preference
-      let rotateKey = getPref(key: .RotateUsedKey) as! Bool
+      let rotateKey = prefBool(.RotateUsedKey)
       cryptLog("RotateUsedKey Preferences is set to %{public}@", log: checkLog, type: .default, String(describing: rotateKey))
 
       // Check for RemovePlist Preferences
-      let removePlist = getPref(key: .RemovePlist) as! Bool
+      let removePlist = prefBool(.RemovePlist)
       cryptLog("RemovePlist Preferences is set to %{public}@", log: checkLog, type: .default, String(describing: removePlist))
 
-      let useKeychain = getPref(key: .StoreRecoveryKeyInKeychain) as! Bool
+      let useKeychain = prefBool(.StoreRecoveryKeyInKeychain)
+      let generateKey = prefBool(.GenerateNewKey)
 
-      // Check to see if we have a recovery key somewhere
-      let recoveryKeyExists: Bool = hasRecoveryKey(path: filepath, useKeychain: useKeychain)
-      let generateKey = getPref(key: .GenerateNewKey) as! Bool
-      let alreadyGeneratedKey = getPref(key: .RotatedKey) as! Bool
-
-      if (!recoveryKeyExists && !removePlist && rotateKey) || generateKey {
-        if alreadyGeneratedKey {
-          cryptLog("We've already generated a new key. If you wish to generate another key please remove RotatedKey from preferences...", log: checkLog, type: .default)
-          allowLogin()
-          return
-        }
-        // If key is missing from disk and we aren't supposed to remove it we should generate a new key...
+      if shouldGenerateKey(presence: keyPresence(useKeychain: useKeychain, outputPath: filepath),
+                           username: username as String, useKeychain: useKeychain, removePlist: removePlist,
+                           rotateUsedKey: rotateKey, generateNewKey: generateKey,
+                           rotatedKey: prefBool(.RotatedKey)) {
         cryptLog("Conditions for making a new key have been met. Attempting to generate a new key...", log: checkLog, type: .default)
         do {
-          try _ = rotateRecoveryKey(the_settings, filepath: filepath)
+          try rotateRecoveryKey(the_settings, filepath: filepath) {
+            if generateKey {
+              cryptLog("We've rotated the key and GenerateNewKey was True, setting to RotatedKey to avoid multiple generations", log: checkLog, type: .default)
+              _ = setPref(key: .RotatedKey, value: true)
+            }
+          }
         } catch let error as NSError {
           cryptLog("Caught error trying to rotate recovery key: %{public}@", log: checkLog, type: .error, error.localizedDescription)
-          allowLogin()
-          return
-        }
-
-        if generateKey {
-          cryptLog("We've rotated the key and GenerateNewKey was True, setting to RotatedKey to avoid multiple generations", log: checkLog, type: .default)
-          // set to false for house keeping, setPref will also sync to disk
-          _ = setPref(key: .RotatedKey, value: true)
         }
         allowLogin()
         return

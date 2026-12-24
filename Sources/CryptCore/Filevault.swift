@@ -49,16 +49,20 @@ public func checkAuthRestart() -> Bool {
 
 // Check if some information on filevault whether it's encrypted and if decrypting.
 public func getFVEnabled() -> (encrypted: Bool, decrypting: Bool) {
+  fileVaultStatus() ?? (false, false)
+}
+
+/// The FileVault state, or nil when fdesetup did not answer in time.
+func fileVaultStatus(timeout: TimeInterval = 10) -> (encrypted: Bool, decrypting: Bool)? {
   cryptLog("Checking the current status of FileVault..", log: filevaultLog, type: .default)
-  let task = Process()
-  task.launchPath = "/usr/bin/fdesetup"
-  task.arguments = ["status"]
-  let pipe = Pipe()
-  task.standardOutput = pipe
-  task.launch()
-  let data = pipe.fileHandleForReading.readDataToEndOfFile()
-  guard let output: String = String(data: data, encoding: String.Encoding.utf8)
-  else { return (false, false) }
+  let answer = ResultBox()
+  let finished = runBounded("/usr/bin/fdesetup", ["status"], timeout: timeout) { status, output, _ in
+    if status != -1 { answer.output = String(data: output, encoding: .utf8) }
+  }
+  guard finished, let output = answer.output else {
+    cryptLog("fdesetup did not report the FileVault status", log: filevaultLog, type: .error)
+    return nil
+  }
   if (output.range(of: "FileVault is On.")) != nil {
     cryptLog("Filevault is On...", log: filevaultLog, type: .default)
     return (true, false)
@@ -69,6 +73,93 @@ public func getFVEnabled() -> (encrypted: Bool, decrypting: Bool) {
     cryptLog("FileVault is not enabled...", log: filevaultLog, type: .error)
     return (false, false)
   }
+}
+
+/// Written by the command's thread before it signals, read only after the wait.
+private final class ResultBox: @unchecked Sendable {
+  var output: String?
+}
+
+/// Runs a command, waiting no longer than `timeout`. A command still running is
+/// left to finish, never killed, and `completion` runs when it does. Returns
+/// false when the wait timed out. A command that cannot start reports status -1.
+@discardableResult
+func runBounded(_ path: String, _ arguments: [String], stdin: Data? = nil, timeout: TimeInterval,
+                completion: @escaping @Sendable (Int32, Data, Data) -> Void) -> Bool {
+  let process = Process()
+  process.executableURL = URL(fileURLWithPath: path)
+  process.arguments = arguments
+  let inPipe = Pipe()
+  let outPipe = Pipe()
+  let errorPipe = Pipe()
+  process.standardInput = inPipe
+  process.standardOutput = outPipe
+  process.standardError = errorPipe
+  do {
+    try process.run()
+  } catch {
+    completion(-1, Data(), Data(error.localizedDescription.utf8))
+    return true
+  }
+
+  // A child that exits without reading must not raise SIGPIPE in the login process.
+  _ = fcntl(inPipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+  if let stdin { try? inPipe.fileHandleForWriting.write(contentsOf: stdin) }
+  try? inPipe.fileHandleForWriting.close()
+
+  let done = DispatchSemaphore(value: 0)
+  DispatchQueue.global(qos: .userInitiated).async {
+    let output = (try? outPipe.fileHandleForReading.readToEnd()) ?? Data()
+    let error = (try? errorPipe.fileHandleForReading.readToEnd()) ?? Data()
+    process.waitUntilExit()
+    completion(process.terminationStatus, output, error)
+    done.signal()
+  }
+  return done.wait(timeout: .now() + timeout) == .success
+}
+
+// MARK: - The login plugin's decision
+
+enum KeyPresence: Equatable {
+  case held, missing, unknown
+}
+
+/// Whether the machine holds a key. In keychain mode a key still waiting in the
+/// output file counts, and a keychain that cannot be searched is not "missing".
+func keyPresence(useKeychain: Bool, outputPath: String, owner: uid_t = 0,
+                 keychain: () -> KeyPresence = keychainKeyPresence) -> KeyPresence {
+  if !useKeychain { return checkFileExists(path: outputPath) ? .held : .missing }
+  let found = keychain()
+  if found == .missing, trustedRecoveryKey(atPath: outputPath, owner: owner) != nil { return .held }
+  return found
+}
+
+/// Looks for the item without asking for its data, so no access list is
+/// consulted and nothing can prompt at the login window.
+func keychainKeyPresence() -> KeyPresence {
+  guard let keychain = getSecKeychain(path: systemKeychainPath) else { return .unknown }
+  let query: [CFString: Any] = [
+    kSecClass: kSecClassGenericPassword,
+    kSecMatchSearchList: [keychain],
+    kSecAttrLabel: recoveryKeyLabel,
+    kSecReturnAttributes: true,
+  ]
+  var result: CFTypeRef?
+  switch KeychainLookup(status: SecItemCopyMatching(query as CFDictionary, &result)) {
+  case .found: return .held
+  case .notFound: return .missing
+  case .failed: return .unknown
+  }
+}
+
+/// Whether this login should generate a new recovery key. RemovePlist and
+/// RotatedKey limit the missing-key case only in file mode: RotatedKey records
+/// that a GenerateNewKey request was met.
+func shouldGenerateKey(presence: KeyPresence, username: String, useKeychain: Bool, removePlist: Bool,
+                       rotateUsedKey: Bool, generateNewKey: Bool, rotatedKey: Bool) -> Bool {
+  if generateNewKey && !rotatedKey { return true }
+  guard rotateUsedKey, presence == .missing, !["root", "_mbsetupuser"].contains(username) else { return false }
+  return useKeychain || (!removePlist && !rotatedKey)
 }
 
 func enableFileVault(_ theSettings: NSDictionary, filepath: String) throws -> Bool {
@@ -131,64 +222,34 @@ func enableFileVault(_ theSettings: NSDictionary, filepath: String) throws -> Bo
   return try handleFileVaultOutput(outputData: outputData, filepath: filepath)
 }
 
-/**
- Rotates the FileVault recovery key.
- 
- This function attempts to rotate the FileVault recovery key using the provided settings.
- It serializes the settings to a property list, executes the `fdesetup` command to change the recovery key,
- and writes the new key to the specified file path if successful.
- 
- - Parameters:
- - theSettings: A dictionary containing the settings for the `fdesetup` command.
- - filepath: The file path where the new recovery key should be written.
- - useKeychain: A boolean indicating whether to use the keychain.
- - Returns: A boolean indicating whether the key rotation was successful.
- - Throws: An error of type `FileVaultError` if the process fails.
- */
-func rotateRecoveryKey(_ theSettings: NSDictionary, filepath: String) throws -> Bool {
+/// Generates a new recovery key and keeps it. Login waits at most `timeout`;
+/// a slower fdesetup is left running and its key is kept when it arrives.
+/// `onKept` runs once a new key has been saved.
+func rotateRecoveryKey(_ theSettings: NSDictionary, filepath: String, timeout: TimeInterval = 30,
+                       onKept: @escaping @Sendable () -> Void) throws {
   cryptLog("Attempting to Rotate Recovery Key...", log: filevaultLog, type: .default)
 
   let inputPlist = try PropertyListSerialization.data(fromPropertyList: theSettings,
                                                       format: .xml, options: 0)
 
-  let inPipe = Pipe()
-  let outPipe = Pipe()
-  let errorPipe = Pipe()
-
-  let task = Process()
-  task.launchPath = "/usr/bin/fdesetup"
-  task.arguments = ["changerecovery", "-personal", "-outputplist", "-inputplist"]
-  task.standardInput = inPipe
-  task.standardOutput = outPipe
-  task.standardError = errorPipe
-  task.launch()
-
-  inPipe.fileHandleForWriting.write(inputPlist)
-  inPipe.fileHandleForWriting.closeFile()
-  task.waitUntilExit()
-
-  let errorOut = errorPipe.fileHandleForReading.readDataToEndOfFile()
-  let errorMessage = String(data: errorOut, encoding: .utf8)
-  errorPipe.fileHandleForReading.closeFile()
-
-  if task.terminationStatus != 0 {
-    let termstatus = String(describing: task.terminationStatus)
-    cryptLog("Error: fdesetup terminated with a NON-Zero exit status: %{public}@", log: filevaultLog, type: .error, termstatus)
-    cryptLog("fdesetup Standard Error: %{public}@", log: filevaultLog, type: .error, String(describing: errorMessage))
-    throw FileVaultError.fdeSetupFailed(retCode: task.terminationStatus)
+  let finished = runBounded("/usr/bin/fdesetup", ["changerecovery", "-personal", "-outputplist", "-inputplist"],
+                            stdin: inputPlist, timeout: timeout) { status, outputData, errorData in
+    if status != 0 {
+      cryptLog("Error: fdesetup terminated with a NON-Zero exit status: %{public}@", log: filevaultLog, type: .error, String(describing: status))
+      cryptLog("fdesetup Standard Error: %{public}@", log: filevaultLog, type: .error, String(data: errorData, encoding: .utf8) ?? "")
+      return
+    }
+    if outputData.isEmpty {
+      cryptLog("Error: Found nothing in output data", log: filevaultLog, type: .error)
+      return
+    }
+    if (try? handleFileVaultOutput(outputData: outputData, filepath: filepath)) == true {
+      onKept()
+    }
   }
-
-  cryptLog("Trying to get output data", log: filevaultLog, type: .default)
-  let outputData = outPipe.fileHandleForReading.readDataToEndOfFile()
-  outPipe.fileHandleForReading.closeFile()
-
-  if outputData.count == 0 {
-    cryptLog("Error: Found nothing in output data", log: filevaultLog, type: .error)
-    throw FileVaultError.outputPlistNull
+  if !finished {
+    cryptLog("fdesetup is still running, letting the login continue", log: filevaultLog, type: .error)
   }
-
-  return try handleFileVaultOutput(outputData: outputData, filepath: filepath)
-
 }
 
 public func checkFileExists(path: String) -> Bool {
@@ -222,21 +283,6 @@ func trustedRecoveryKey(atPath path: String, owner: uid_t = 0) -> String? {
         let key = (plist as? [String: Any])?["RecoveryKey"] as? String, !key.isEmpty
   else { return nil }
   return key
-}
-
-public func hasRecoveryKey(path: String, useKeychain: Bool) -> Bool {
-  if !useKeychain {
-    return checkFileExists(path: path)
-  }
-
-  let label = "com.grahamgilbert.crypt.recovery"
-  guard let recoveryKey = getPasswordFromKeychain(label: label) else {
-    cryptLog("Recovery Key NOT found in keychain...", log: filevaultLog, type: .default)
-    return false
-  }
-
-  cryptLog("Recovery Key found in keychain...", log: filevaultLog, type: .default)
-  return true
 }
 
 /// Processes the output from a FileVault operation and handles the storage of recovery information

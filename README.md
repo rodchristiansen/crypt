@@ -97,6 +97,8 @@ $ sudo defaults write /Library/Preferences/com.grahamgilbert.crypt SkipUsers -ar
 
 ### RemovePlist
 
+This concerns the output file only, so it matters when `StoreRecoveryKeyInKeychain` is `FALSE`. In keychain mode a missing key is generated at the next login, and keys are validated and rotated, whatever this is set to. A key an older version left in the output file is sent, moved into the keychain and the file removed.
+
 By default, the plist with the FileVault Key will be removed once it has been escrowed. In a future version of Crypt, there will be the possibility of verifying the escrowed key with the client. In preparation for this feature, you can now choose to leave the key on disk.
 
 ```bash

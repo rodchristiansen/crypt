@@ -13,6 +13,12 @@ once rather than twice in two languages. The Go and Bazel trees are gone.
   server has accepted the key and it has been stored and read back.
 - When the keychain refuses a newly generated key, the key is written to the
   output file and sent from there instead of being lost.
+- `RemovePlist` only concerns the output file. In keychain mode it no longer
+  turns off key validation, server-requested rotation, or the generation of a
+  missing key at login.
+- `PostRunCommand` runs only after a key has been removed.
+- The login plugin waits a limited time for `fdesetup` and shows no keychain
+  prompt.
 
 ### Enhancements
 
