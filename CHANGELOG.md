@@ -11,6 +11,8 @@ once rather than twice in two languages. The Go and Bazel trees are gone.
 - In keychain mode, a recovery key that an older version left in its output
   file is sent when the keychain holds none. The file is removed only after the
   server has accepted the key and it has been stored and read back.
+- When the keychain refuses a newly generated key, the key is written to the
+  output file and sent from there instead of being lost.
 
 ### Enhancements
 

@@ -277,28 +277,37 @@ private func handleFileVaultOutput(outputData: Data, filepath: String) throws ->
     return false
   }
 
-  // check if we are using the keychain if not we'll write it the the output file
-  if getPref(key: .StoreRecoveryKeyInKeychain) as! Bool {
+  return keepRecoveryKey(dictionary, key: recoveryKey, useKeychain: prefBool(.StoreRecoveryKeyInKeychain),
+                         filepath: filepath) { key in
     let acl = recoveryKeyACL()
-    guard syncRecoveryKeyToKeychain(label: recoveryKeyLabel, recoveryKey: recoveryKey, keychain: systemKeychainPath, apps: acl.readers, owners: acl.owners, makeInvisible: acl.invisible) else {
-      cryptLog("Error: Failed to sync recovery key to keychain.", log: filevaultLog, type: .error)
+    guard syncRecoveryKeyToKeychain(label: recoveryKeyLabel, recoveryKey: key, keychain: systemKeychainPath, apps: acl.readers, owners: acl.owners, makeInvisible: acl.invisible) else {
       return false
     }
-
     // We should clear the LastEscrow pref value so we queue up a sync at first run of checkin.
     _ = setPref(key: .LastEscrow, value: Date(timeIntervalSince1970: 0))
     return true
   }
+}
 
-  // if we aren't using the keychain write the data to disk.
+/// Keeps the key fdesetup has just made. The old key is already dead, so when
+/// the keychain will not take the new one it goes to the output file, where
+/// checkin finds it, sends it and moves it into the keychain.
+func keepRecoveryKey(_ output: [String: Any], key: String, useKeychain: Bool, filepath: String,
+                     storeInKeychain: (String) -> Bool) -> Bool {
+  if useKeychain {
+    if storeInKeychain(key) { return true }
+    cryptLog("Error: Failed to sync recovery key to keychain, writing it to %{public}@ instead", log: filevaultLog, type: .error, filepath)
+  }
+
   do {
-    try (outputPlist as! NSDictionary).write(to: URL(filePath: filepath, directoryHint: .notDirectory))
+    let data = try PropertyListSerialization.data(fromPropertyList: output, format: .xml, options: 0)
+    try data.write(to: URL(fileURLWithPath: filepath), options: .atomic)
+    try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: filepath)
     cryptLog("Successfully wrote output plist to %{public}@", log: filevaultLog, type: .default, filepath)
   } catch {
     cryptLog("Error writing output plist to disk: %{public}@", log: filevaultLog, type: .error, error.localizedDescription)
     return false
   }
-
   return true
 }
 
