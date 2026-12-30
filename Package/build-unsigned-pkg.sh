@@ -65,6 +65,12 @@ make -C ManagedEncryptionEscrow app VERSION="$VERSION" || {
 }
 git checkout -- Sources/checkin/Version.swift 2>/dev/null || true
 ESCROW_APP="ManagedEncryptionEscrow/build/pkg-root/$ESCROW_APP_PATH"
+# Every build names the upstream release it is based on.
+UPSTREAM_TAG="$(/usr/bin/plutil -extract tag raw -o - .agents/upstream.json)"
+[[ "$(/usr/libexec/PlistBuddy -c 'Print :UpstreamVersion' "$ESCROW_APP/Contents/Info.plist")" == "$UPSTREAM_TAG" ]] || {
+    echo "The app's Info.plist does not carry UpstreamVersion $UPSTREAM_TAG" >&2
+    exit 1
+}
 bin="$ESCROW_APP/Contents/MacOS/managedencryptionescrow"
 archs="$(lipo -archs "$bin")"
 [[ "$archs" == arm64 ]] || { echo "$bin is not arm64-only: $archs" >&2; exit 1; }

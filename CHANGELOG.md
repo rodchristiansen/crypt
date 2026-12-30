@@ -33,6 +33,12 @@ once rather than twice in two languages. The Go and Bazel trees are gone.
 - A release publishes the package only; the loose `checkin` binary is no
   longer attached.
 
+### Upstream reference
+- `.agents/upstream.json` records the upstream release the fork is based on.
+  The app's `Info.plist` carries it as `UpstreamVersion`, and a release's notes
+  open with `Upstream: grahamgilbert/crypt <tag> (<short sha>)`. A release is
+  titled `Crypt <version>`.
+
 ### Fixes
 - In keychain mode, a recovery key that an older version left in its output
   file is sent when the keychain holds none. The file is removed only after the

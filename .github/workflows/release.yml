@@ -75,6 +75,23 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "build=${version//./}" >> "$GITHUB_OUTPUT"
 
+      # Every release names the upstream release it is based on, recorded in
+      # .agents/upstream.json. The line opens the release notes, and the app
+      # build stamps the same tag into Info.plist as UpstreamVersion.
+      - name: Read the upstream reference
+        id: upstream
+        run: |
+          set -euo pipefail
+          repository=$(plutil -extract repository raw -o - .agents/upstream.json)
+          tag=$(plutil -extract tag raw -o - .agents/upstream.json)
+          commit=$(plutil -extract commit raw -o - .agents/upstream.json)
+          if [[ -z "$repository" || -z "$tag" || ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::.agents/upstream.json must hold repository, tag and a full commit sha"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "line=Upstream: $repository $tag (${commit:0:7})" >> "$GITHUB_OUTPUT"
+
       # The complete Crypt package: the authorisation plugin, the Managed
       # Encryption Escrow app, whose one executable is the window, the
       # scheduled escrow run and the helper, both LaunchDaemons, the PATH entry
@@ -101,13 +118,22 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/pilot-v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TITLE: Crypt ${{ steps.version.outputs.version }}
+          UPSTREAM_LINE: ${{ steps.upstream.outputs.line }}
         run: |
           set -euo pipefail
           if [[ "$GITHUB_REF_NAME" == pilot-v* ]]; then
             gh release create "$GITHUB_REF_NAME" artifacts/Crypt-*.pkg artifacts/Crypt-*.pkg.sha256 \
-              --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --latest=false --title "$GITHUB_REF_NAME" --notes ""
+              --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --latest=false --title "$RELEASE_TITLE" --notes "$UPSTREAM_LINE"
             exit 0
           fi
-          gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1 \
-            || gh release create "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --title "${GITHUB_REF_NAME}" --notes ""
+          # A release written by hand before the tag was pushed keeps its
+          # notes; the upstream line is put above them once.
+          if body=$(gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --json body --jq .body 2>/dev/null); then
+            if [[ "$body" != "$UPSTREAM_LINE"* ]]; then
+              gh release edit "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --notes "${UPSTREAM_LINE}"$'\n\n'"${body}"
+            fi
+          else
+            gh release create "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --title "$RELEASE_TITLE" --notes "$UPSTREAM_LINE"
+          fi
           gh release upload "${GITHUB_REF_NAME}" artifacts/Crypt-*.pkg artifacts/Crypt-*.pkg.sha256 --clobber
