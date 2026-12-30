@@ -97,7 +97,7 @@ struct RunView: View {
             Toggle("Debug", isOn: $showDebug)
                 .toggleStyle(.checkbox)
                 .font(.caption)
-                .help("Show or hide DEBUG lines (checkin writes them when the log level is Debug)")
+                .help("Show or hide DEBUG lines (written when the log level is Debug)")
 
             if !xpcClient.outputLines.isEmpty && !xpcClient.isRunning {
                 clearButton

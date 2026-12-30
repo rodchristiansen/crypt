@@ -25,7 +25,7 @@ struct ManagedEncryptionEscrowEntry {
             }
             HelperDaemon.run()
         case nil:
-            if geteuid() == 0 || CommandLine.arguments[0].hasSuffix("/checkin") {
+            if geteuid() == 0 {
                 await CheckinCLI.run(arguments: [])
             } else {
                 ManagedEncryptionEscrowApp.main()

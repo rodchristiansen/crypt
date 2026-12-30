@@ -3,8 +3,8 @@
 //  Managed Encryption Escrow
 //
 //  The protocol, constants and run modes shared by the GUI and the privileged
-//  helper. Nothing here touches Crypt itself; the helper runs the installed
-//  checkin binary with the fixed arguments a run mode names.
+//  helper. Nothing here touches Crypt itself; the helper runs the escrow
+//  engine built into the app in the fixed mode a run names.
 //
 
 import Foundation
@@ -15,11 +15,9 @@ public let kHelperMachServiceName = "com.grahamgilbert.crypt.helper"
 public enum EscrowConstants {
     /// Crypt's preference domain. The helper writes only this domain.
     public static let preferenceDomain = "com.grahamgilbert.crypt"
-    /// The signed Info.plist distinguishes the GUI from the legacy executable.
+    /// The bundle identifier in the app's signed Info.plist.
     public static let appIdentifier = "com.grahamgilbert.crypt.gui"
     public static let checkinSigningIdentifier = "checkin"
-    /// The checkin binary, as the Crypt package installs it.
-    public static let checkinExecutablePath = "/Library/Crypt/checkin"
     /// Where checkin and the login plugin write crypt.log and its daily rolls.
     public static let logsDirectory = "/Library/Managed Encryption/logs"
     /// The authorization right an administrator must hold for a change: a
@@ -82,7 +80,7 @@ public extension RunMode {
     static func describeExit(_ code: Int32) -> String? {
         switch code {
         case 1: "general error"
-        case 2: "checkin was not run as root"
+        case 2: "the run was not started as root"
         case 3: "configuration error"
         case 4: "no recovery key held"
         case 5: "escrow failed"

@@ -63,15 +63,21 @@ private func developerIDTeam(at path: String, bundleIdentifier: String?) -> Stri
   return team
 }
 
-/// Keep the current readers and grant the successor access only when it
-/// shares the legacy reader's Developer ID signing team.
+/// Keep the configured readers and add the Managed Encryption Escrow app, the
+/// one executable the package installs, to the default policy. The default
+/// policy still names the checkin path earlier builds installed, so that entry
+/// is what marks it. While a Mac still has that binary the app must share its
+/// Developer ID team; once it is gone the app must carry a valid Developer ID
+/// signature with the checkin signing identifier and the app's bundle
+/// identifier. A custom policy that leaves out the checkin path is not touched.
 func recoveryKeyReaders(
-  configured: [String], signingTeam: (String, String?) -> String? = developerIDTeam(at:bundleIdentifier:)
+  configured: [String], signingTeam: (String, String?) -> String? = developerIDTeam(at:bundleIdentifier:),
+  fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
 ) -> [String] {
   guard #available(macOS 14, *), configured.contains(legacyCheckinPath),
         !configured.contains(managedEscrowAppPath),
-        let legacyTeam = signingTeam(legacyCheckinPath, nil),
-        signingTeam(managedEscrowAppPath, managedEscrowBundleID) == legacyTeam else { return configured }
+        let appTeam = signingTeam(managedEscrowAppPath, managedEscrowBundleID) else { return configured }
+  if fileExists(legacyCheckinPath), signingTeam(legacyCheckinPath, nil) != appTeam { return configured }
   return configured + [managedEscrowAppPath]
 }
 

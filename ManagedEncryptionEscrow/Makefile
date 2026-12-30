@@ -23,7 +23,8 @@ APP_CONTENTS = $(PKG_ROOT)/$(APP_BUNDLE_PATH)/Contents
 APP_EXECUTABLE = managedencryptionescrow
 ESCROW_LABEL = com.grahamgilbert.crypt
 HELPER_LABEL = com.grahamgilbert.crypt.helper
-# Reuse the escrow reader identity stored in existing Keychain ACLs.
+# Reuse the escrow reader identity stored in existing Keychain ACLs: earlier
+# builds read the recovery key as a separate binary signed with this identifier.
 CHECKIN_SIGNING_IDENTIFIER = checkin
 
 # The output path differs between toolchains, so ask SwiftPM for it.
@@ -96,8 +97,6 @@ app: build
 		/usr/libexec/PlistBuddy -c "Add :BundleProgram string Contents/MacOS/$(APP_EXECUTABLE)" "$$plist"; \
 		/usr/libexec/PlistBuddy -c "Set :ProgramArguments:0 $(APP_EXECUTABLE)" "$$plist"; \
 	done
-	@/usr/libexec/PlistBuddy -c 'Add :ProgramArguments:1 string --cli' \
-		"$(APP_CONTENTS)/Library/LaunchDaemons/$(ESCROW_LABEL).plist"
 	@chmod 755 "$(APP_CONTENTS)/MacOS/"*
 	@for bin in "$(APP_CONTENTS)/MacOS/"*; do \
 		vtool -set-build-version macos $(DEPLOYMENT_TARGET) $(SDK_VERSION) -replace -output "$$bin.stamped" "$$bin" && \

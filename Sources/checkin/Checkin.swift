@@ -34,7 +34,7 @@ enum LegacyArguments {
 
 struct Checkin: AsyncParsableCommand {
   static let configuration = CommandConfiguration(
-    commandName: "checkin",
+    commandName: "managedencryptionescrow",
     abstract: "Escrow this machine's FileVault recovery key to a Crypt server.",
     version: cryptVersion,
     subcommands: [Escrow.self, Rotate.self, Verify.self, Config.self, AuthMechsCommand.self, KeychainAccessCommand.self],
@@ -91,7 +91,7 @@ func reportedFailure(_ error: Error) -> ExitCode {
 /// Refuses to continue when not running as root, which every command here needs.
 func requireRoot() throws {
   guard geteuid() != 0 else { return }
-  emitCheckinOutput("checkin must be run as root", error: true)
+  emitCheckinOutput("managedencryptionescrow must be run as root", error: true)
   throw ExitCode(CryptExitCode.notRoot.rawValue)
 }
 

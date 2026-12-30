@@ -78,7 +78,7 @@ final class KeychainMigrationTests: XCTestCase {
   func testAddsOnlyTheManagedBundleFromTheLegacySigningTeam() throws {
     guard #available(macOS 14, *) else { throw XCTSkip("The Managed app requires macOS 14.") }
     let configured = [legacyCheckinPath, "/Applications/Custom Escrow.app"]
-    let result = recoveryKeyReaders(configured: configured) { path, identifier in
+    let result = recoveryKeyReaders(configured: configured, signingTeam: { path, identifier in
       switch path {
       case legacyCheckinPath:
         XCTAssertNil(identifier)
@@ -89,15 +89,40 @@ final class KeychainMigrationTests: XCTestCase {
         return nil
       }
       return "TEAM"
-    }
+    }, fileExists: { $0 == legacyCheckinPath })
     XCTAssertEqual(result, configured + [managedEscrowAppPath])
   }
 
   func testKeepsExistingReadersWhenSignersDiffer() {
     let configured = [legacyCheckinPath]
-    XCTAssertEqual(recoveryKeyReaders(configured: configured) { path, _ in
+    XCTAssertEqual(recoveryKeyReaders(configured: configured, signingTeam: { path, _ in
       path == legacyCheckinPath ? "LEGACY" : "OTHER"
-    }, configured)
+    }, fileExists: { $0 == legacyCheckinPath }), configured)
+  }
+
+  func testKeepsExistingReadersWhenARemainingCheckinIsNotSigned() {
+    let configured = [legacyCheckinPath]
+    XCTAssertEqual(recoveryKeyReaders(configured: configured, signingTeam: { path, _ in
+      path == managedEscrowAppPath ? "TEAM" : nil
+    }, fileExists: { $0 == legacyCheckinPath }), configured)
+  }
+
+  func testAddsTheSignedManagedBundleOnceCheckinIsGone() throws {
+    guard #available(macOS 14, *) else { throw XCTSkip("The Managed app requires macOS 14.") }
+    let configured = [legacyCheckinPath]
+    let result = recoveryKeyReaders(configured: configured, signingTeam: { path, identifier in
+      XCTAssertEqual(path, managedEscrowAppPath, "A checkin that is gone has no signature to read")
+      XCTAssertEqual(identifier, managedEscrowBundleID)
+      return "TEAM"
+    }, fileExists: { _ in false })
+    XCTAssertEqual(result, configured + [managedEscrowAppPath])
+  }
+
+  func testNeverAddsAManagedBundleWithoutADeveloperIDSignature() {
+    let configured = [legacyCheckinPath]
+    XCTAssertEqual(recoveryKeyReaders(
+      configured: configured, signingTeam: { _, _ in nil }, fileExists: { _ in false }
+    ), configured)
   }
 
   func testPreservesExplicitManagedReaderWithoutDuplicatingIt() {

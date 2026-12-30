@@ -18,7 +18,7 @@ permissions:
 
 jobs:
   build:
-    name: Build the arm64 checkin binary
+    name: Build the Crypt package
     runs-on: xcode-27
     timeout-minutes: 30
 
@@ -52,16 +52,8 @@ jobs:
       - name: Test
         run: swift test
 
-      - name: Build
-        run: MACOSX_DEPLOYMENT_TARGET=13.0 swift build -c release --arch arm64 --product checkin
-
-      - name: Stage the artifact
-        run: |
-          mkdir -p artifacts
-          bin=$(MACOSX_DEPLOYMENT_TARGET=13.0 swift build -c release --arch arm64 --product checkin --show-bin-path)
-          cp "$bin/checkin" artifacts/checkin
-          lipo -info artifacts/checkin
-          shasum -a 256 artifacts/checkin | tee artifacts/checkin.sha256
+      - name: Check the install layout
+        run: Package/check-layout.sh
 
       - name: Derive the version from the tag
         id: version
@@ -83,24 +75,26 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "build=${version//./}" >> "$GITHUB_OUTPUT"
 
-      # The complete Crypt package: the authorisation plugin, checkin, its
-      # LaunchDaemon, the Managed Encryption Escrow window with its helper and
-      # the helper's LaunchDaemon, and the scripts that register the login
-      # mechanisms and load the helper. Its build number comes from the tag,
-      # so it always sorts above upstream's.
+      # The complete Crypt package: the authorisation plugin, the Managed
+      # Encryption Escrow app, whose one executable is the window, the
+      # scheduled escrow run and the helper, both LaunchDaemons, the PATH entry
+      # and the scripts that register the login mechanisms and load the
+      # daemons. Its build number comes from the tag, so it always sorts above
+      # upstream's.
       - name: Build the unsigned Crypt package
         run: |
           set -euo pipefail
+          mkdir -p artifacts
           Package/build-unsigned-pkg.sh "${{ steps.version.outputs.version }}" "${{ steps.version.outputs.build }}" artifacts
           cd artifacts && shasum -a 256 "Crypt-${{ steps.version.outputs.version }}.pkg" > "Crypt-${{ steps.version.outputs.version }}.pkg.sha256"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: checkin-arm64
+          name: crypt-pkg-arm64
           path: artifacts/
 
-      # The binary and the package published here are unsigned and
-      # unnotarised. Whoever deploys them signs every binary inside, innermost
+      # The package published here is unsigned and unnotarised. Whoever
+      # deploys it signs every binary inside, innermost
       # first, then the package; the window's helper refuses every client
       # until the app and helper carry the same Developer ID.
       - name: Attach to the release
@@ -110,10 +104,10 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$GITHUB_REF_NAME" == pilot-v* ]]; then
-            gh release create "$GITHUB_REF_NAME" artifacts/checkin artifacts/checkin.sha256 artifacts/Crypt-*.pkg artifacts/Crypt-*.pkg.sha256 \
+            gh release create "$GITHUB_REF_NAME" artifacts/Crypt-*.pkg artifacts/Crypt-*.pkg.sha256 \
               --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --latest=false --title "$GITHUB_REF_NAME" --notes ""
             exit 0
           fi
           gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1 \
             || gh release create "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --title "${GITHUB_REF_NAME}" --notes ""
-          gh release upload "${GITHUB_REF_NAME}" artifacts/checkin artifacts/checkin.sha256 artifacts/Crypt-*.pkg artifacts/Crypt-*.pkg.sha256 --clobber
+          gh release upload "${GITHUB_REF_NAME}" artifacts/Crypt-*.pkg artifacts/Crypt-*.pkg.sha256 --clobber
