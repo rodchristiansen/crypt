@@ -119,6 +119,12 @@ list; this is what each change is for.
 | `tag` | The newest upstream release tag whose changes the fork contains |
 | `commit` | The full commit that tag points at |
 
+Every reader goes through `Package/read-upstream.sh`, which refuses a value
+outside a strict pattern: the tag and branch are letters, digits, dot,
+underscore and hyphen, starting with a letter or digit, and the commit is a
+full hex sha. The values are only ever passed on as quoted variables or
+through the environment, never pasted into command text.
+
 The app build stamps `tag` into the app's `Info.plist` as `UpstreamVersion`,
 and the release workflow opens the release notes with
 `Upstream: grahamgilbert/crypt <tag> (<short sha>)`. Update the file in the
@@ -128,11 +134,14 @@ same pull request that brings an upstream release in, and never otherwise.
 
 `.agents/skills/upstream-sync/sync` wraps the git commands. It uses only `git`
 and `gh`, fetches from upstream, pushes nowhere, and refuses to run when
-`origin` is upstream itself or is not a fork of it.
+`origin` is upstream itself or is not a fork of it. It checks every value from
+`.agents/upstream.json` and its own `<tag>` argument against a strict pattern
+(letters, digits, dot, underscore and hyphen) before using one in a ref,
+branch or folder name.
 
 Show how far apart the fork and upstream are, the recorded and the newest
-upstream release, any upstream tag missing from the fork, and the upstream
-files the fork modifies:
+upstream release, which upstream tags are merged and may be pushed to the fork
+and which are not merged yet, and the upstream files the fork modifies:
 
 ```
 .agents/skills/upstream-sync/sync status
@@ -164,23 +173,33 @@ or pushed:
 ```
 
    The same steps by hand, if the helper cannot be used, are to fetch
-   upstream:
+   upstream's branch and its tags. The tags go into their own namespace,
+   `refs/upstream-tags/`, and not into `refs/tags/`, so an upstream tag can
+   never be mistaken for one of the fork's refs:
 
 ```
-git fetch upstream --tags
+git fetch --no-tags upstream '+refs/heads/master:refs/remotes/upstream/master' '+refs/tags/*:refs/upstream-tags/*'
 ```
 
-   then create the worktree and branch:
+   then create the worktree and branch from the fork's default branch, named
+   in full:
 
 ```
-git worktree add .worktrees/sync-upstream-<tag> -b sync/upstream-<tag> origin/master
+git worktree add -b sync/upstream-<tag> .worktrees/sync-upstream-<tag> refs/remotes/origin/master
 ```
 
-   and, inside that worktree, merge the tag without committing:
+   and, inside that worktree, merge the upstream tag from its namespace
+   without committing:
 
 ```
-git merge --no-commit --no-ff <tag>
+git merge --no-commit --no-ff refs/upstream-tags/<tag>
 ```
+
+   Always write refs in full like this (`refs/remotes/origin/master`,
+   `refs/remotes/upstream/master`, `refs/upstream-tags/<tag>`). A short name
+   such as `master` or `6.0.1` resolves to whichever ref git finds first, and
+   an upstream tag or branch with the same name as a local ref would then be
+   used in its place.
 
 3. Resolve the conflicts, working in the worktree. Use the table above for
    the modified files. For a file the fork no longer has (git reports it as
@@ -197,14 +216,14 @@ git rm <path>
    changed:
 
 ```
-git log --oneline <previous tag>..<tag>
+git log --oneline refs/upstream-tags/<previous tag>..refs/upstream-tags/<tag>
 ```
 
 5. Update `.agents/upstream.json`: set `tag` to the new tag and `commit` to
    the commit it points at, which this prints:
 
 ```
-git rev-parse '<tag>^{commit}'
+git rev-parse 'refs/upstream-tags/<tag>^{commit}'
 ```
 
 6. Add a line to the Unreleased section of `CHANGELOG.md` naming the upstream
@@ -220,11 +239,21 @@ git rev-parse '<tag>^{commit}'
 gh pr create -R <fork owner>/crypt --base master
 ```
 
-9. After the merge, make sure upstream's release tag exists in the fork, so
-   every upstream release has a reference there. Push it to `origin` only:
+9. Only after the sync pull request has merged, give the fork a reference to
+   the upstream release by pushing that one upstream tag, to `origin` only.
+   Do not push it earlier and do not push every upstream tag the fork lacks:
+   a tag in the fork for code that was never merged looks reviewed when it is
+   not. `sync status` says which upstream tags are merged and may be pushed,
+   and marks the rest "do not push": those not merged yet, and any
+   upstream tag that is not a plain version number, such as one shaped like
+   the fork's own release names or named like a branch. It never pushes
+   itself.
+   The fork's release workflow starts only on the fork's own
+   `vYYYY.MM.DD.HHMM` and `pilot-vYYYY.MM.DD.HHMM` names and its first step
+   refuses any other tag, so an upstream version tag cannot start a release.
 
 ```
-git push origin refs/tags/<tag>
+git push origin refs/upstream-tags/<tag>:refs/tags/<tag>
 ```
 
 ## When a merge does not apply: porting
@@ -240,7 +269,7 @@ To carry such a change over:
 1. Read the upstream diff for the files the fork replaced.
 
 ```
-git diff <previous tag> <tag> -- cmd pkg authmod Filevault.swift Keychain.swift Logging.swift Preferences.swift
+git diff refs/upstream-tags/<previous tag> refs/upstream-tags/<tag> -- cmd pkg authmod Filevault.swift Keychain.swift Logging.swift Preferences.swift
 ```
 
 2. Work out the behaviour, not the code: what does the client now do that it
@@ -272,6 +301,13 @@ A ported change to escrow behaviour falls under the caution at the top: its
 own review and its own tests.
 
 ## Testing
+
+The helper has its own tests, which build throwaway repositories and use no
+network. `Package/check-layout.sh` runs them too:
+
+```
+.agents/skills/upstream-sync/test-sync
+```
 
 Run builds and tests on a build machine, not on a desktop someone is working
 at, and never touch the authorization database on a machine in use.
@@ -325,7 +361,7 @@ for a prerelease. Upstream's own tags (`6.0.1` and so on) are plain numbers
 and are never moved, renamed or reused. Create and push the tag to `origin`:
 
 ```
-git tag v<version> origin/master
+git tag v<version> refs/remotes/origin/master
 ```
 
 ```
@@ -345,7 +381,9 @@ What the workflow's checks guard:
 | `swift test` | The escrow engine's behaviour, including who may read a recovery key |
 | `Package/check-layout.sh` | The LaunchDaemons run the app's executable; nothing is built under `/Library/Crypt`; no link is created; an upgrade removes the old `checkin` and leaves the plugin and other content alone; a wrongly signed app, an unreadable Keychain item or macOS 13 is refused before the schedule changes |
 | The version step | A release tag is `YYYY.MM.DD.HHMM`; the plugin's build number comes from it, so it sorts above upstream's |
-| The upstream step | `.agents/upstream.json` names a tag and a full commit |
+| The first step and the tag filter | Only a `vYYYY.MM.DD.HHMM` or `pilot-vYYYY.MM.DD.HHMM` tag builds a release; an upstream version tag never does |
+| The default-branch step | The tagged commit is on the fork's default branch, so a release is only ever built from merged code |
+| The upstream step | Every field of `.agents/upstream.json` passes `Package/read-upstream.sh` |
 | `Package/build-unsigned-pkg.sh` | The plugin and the app are arm64; the plugin carries the build number; the app has exactly one executable and carries `UpstreamVersion`; the payload has `/etc/paths.d/crypt`, both LaunchDaemons, nothing under `/Library/Crypt` and no link |
 
 After a release, write its notes under the upstream line: what changed, and

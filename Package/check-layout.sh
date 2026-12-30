@@ -187,6 +187,25 @@ rm "$ROOT/private/etc/paths.d/crypt"
 [[ "$(cat "$ROOT/private/etc/paths.d/crypt")" == "$APP_BIN" ]] || fail "repair: /etc/paths.d/crypt was not rewritten"
 echo "ok: a missing paths.d entry is rewritten"
 
+# 3a. Links under /Library/Crypt are never followed. A checkin that is a link
+#     is removed as the link and its target stays; when /Library/Crypt itself
+#     is a link, nothing behind it is removed. Nothing there is ever executed.
+run_case linked ok
+mkdir "$WORK/outside"
+printf '#!/bin/bash\ntouch "%s"\n' "$WORK/outside/ran" > "$WORK/outside/checkin"
+chmod 755 "$WORK/outside/checkin"
+ln -s "$WORK/outside/checkin" "$ROOT/Library/Crypt/checkin"
+"$WORK/postinstall" pkg "$ROOT" "" / > /dev/null 2>&1 || fail "linked: postinstall failed on a checkin that is a link"
+[[ ! -L "$ROOT/Library/Crypt/checkin" ]] || fail "linked: the checkin link was not removed"
+[[ -e "$WORK/outside/checkin" ]] || fail "linked: the link's target was removed"
+mv "$ROOT/Library/Crypt" "$ROOT/Library/Crypt.real"
+ln -s "$WORK/outside" "$ROOT/Library/Crypt"
+"$WORK/postinstall" pkg "$ROOT" "" / > "$WORK/linked/out3" 2>&1 || fail "linked: postinstall failed when /Library/Crypt is a link"
+[[ -e "$WORK/outside/checkin" ]] || fail "linked: a file was removed through a /Library/Crypt link"
+grep -q "is a symbolic link; nothing in it was removed" "$WORK/linked/out3" || fail "linked: no warning for a linked /Library/Crypt"
+[[ ! -e "$WORK/outside/ran" ]] || fail "linked: something under /Library/Crypt was executed"
+echo "ok: links under /Library/Crypt are not followed, and nothing there is executed"
+
 # 4. An app that is not signed as the escrow engine requires: refuse, and
 #    leave the old checkin and the loaded schedule alone.
 run_case unsigned refuse STUB_CODESIGN_STATUS=1
@@ -206,5 +225,80 @@ run_case macos13 refuse STUB_OS_VERSION=13.7
 [[ ! -s "$CALLS" ]] || fail "macos13: something ran after the refusal: $(cat "$CALLS")"
 grep -q '<os-version min="14.0.0" />' Package/Distribution-Template || fail "the distribution must refuse macOS 13"
 echo "ok: macOS 13 is refused by the distribution, and by postinstall before it runs anything"
+
+# --- The upstream reference -------------------------------------------------
+# .agents/upstream.json feeds release notes, an Info.plist and git ref names.
+# Every reader goes through read-upstream.sh; prove it refuses a value that
+# could become command text, and that nothing it is given gets run.
+bash -n Package/read-upstream.sh
+bash -n .agents/skills/upstream-sync/sync
+bash -n .agents/skills/upstream-sync/test-sync
+Package/read-upstream.sh line >/dev/null || fail ".agents/upstream.json does not pass read-upstream.sh"
+canary="$WORK/canary"
+write_record() {
+    /usr/bin/plutil -create xml1 "$WORK/record.plist"
+    /usr/bin/plutil -insert repository -string "$1" "$WORK/record.plist"
+    /usr/bin/plutil -insert default_branch -string "$2" "$WORK/record.plist"
+    /usr/bin/plutil -insert tag -string "$3" "$WORK/record.plist"
+    /usr/bin/plutil -insert commit -string "$4" "$WORK/record.plist"
+    /usr/bin/plutil -convert json -o "$WORK/record.json" "$WORK/record.plist"
+}
+good_sha=0123456789abcdef0123456789abcdef01234567
+write_record owner/name master 6.0.1 "$good_sha"
+[[ "$(Package/read-upstream.sh line "$WORK/record.json")" == "Upstream: owner/name 6.0.1 (0123456)" ]] ||
+    fail "read-upstream.sh did not print the upstream line for a valid record"
+bad_tags=("v1; touch $canary" 'v1 beta' "v1'x" 'v1"x' '$(touch '"$canary"')' '`touch '"$canary"'`' '-rf' '.hidden' 'a/b' 'v1&x' "$(printf 'x%.0s' {1..65})" '')
+for bad in "${bad_tags[@]}"; do
+    write_record owner/name master "$bad" "$good_sha"
+    for want in tag line commit; do
+        if Package/read-upstream.sh "$want" "$WORK/record.json" >/dev/null 2>&1; then
+            fail "read-upstream.sh accepted the tag: $bad"
+        fi
+    done
+    if .agents/skills/upstream-sync/sync start "$bad" >/dev/null 2>&1; then
+        fail "sync start accepted the tag: $bad"
+    fi
+done
+# A name shaped like a branch or like one of the fork's own releases is not an
+# upstream version, so it can never stand in for a merged upstream tag.
+for bad in master origin/master refs/heads/master HEAD main v2026.10.13.0103 pilot-v2026.12.24.1421 6 6.0.1.lock 6..1; do
+    if .agents/skills/upstream-sync/sync start "$bad" >/dev/null 2>&1; then
+        fail "sync start accepted a name that is not an upstream version tag: $bad"
+    fi
+done
+if grep -nE '"(origin|upstream)/|refs/tags/\$' .agents/skills/upstream-sync/sync | grep -vE 'echo|printf|sed -n'; then
+    fail "the sync helper must name refs in full and read upstream tags from refs/upstream-tags"
+fi
+for bad in 'XYZ' '0123456' "$good_sha; touch $canary" "${good_sha}0" 'ABCDEF0123456789ABCDEF0123456789ABCDEF01'; do
+    write_record owner/name master 6.0.1 "$bad"
+    if Package/read-upstream.sh commit "$WORK/record.json" >/dev/null 2>&1; then fail "read-upstream.sh accepted the commit: $bad"; fi
+done
+for bad in 'owner' 'owner/na me' "owner/name; touch $canary" 'owner/a/b' '-o/name'; do
+    write_record "$bad" master 6.0.1 "$good_sha"
+    if Package/read-upstream.sh repository "$WORK/record.json" >/dev/null 2>&1; then fail "read-upstream.sh accepted the repository: $bad"; fi
+done
+write_record owner/name "master; touch $canary" 6.0.1 "$good_sha"
+if Package/read-upstream.sh default_branch "$WORK/record.json" >/dev/null 2>&1; then fail "read-upstream.sh accepted a branch with shell characters"; fi
+[[ ! -e "$canary" ]] || fail "a value from the upstream record was executed"
+echo "ok: tags, commits, repositories and branches with spaces, quotes or shell characters are refused, and none is run"
+
+# The tag never reaches make or command text, and a release starts only from
+# the fork's own release names.
+if grep -nE 'UpstreamVersion[^"]*\$\(|PlistBuddy[^|]*UpstreamVersion[^|]*\$' ManagedEncryptionEscrow/Makefile Package/build-unsigned-pkg.sh; then
+    fail "the upstream tag must not be expanded into a command"
+fi
+if grep -nE 'upstream\.json' .github/workflows/*.yml | grep -vE "^[^:]+:[0-9]+:[[:space:]]*(#|- ')"; then
+    fail "workflows must read .agents/upstream.json through Package/read-upstream.sh"
+fi
+grep -q 'merge-base --is-ancestor "$commit" "$default_ref"' .github/workflows/release.yml ||
+    fail "the release workflow must check that the tagged commit is on the default branch"
+grep -qF "'v[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[0-9][0-9][0-9][0-9]'" .github/workflows/release.yml ||
+    fail "the release workflow must start only on vYYYY.MM.DD.HHMM tags"
+if grep -nE "^[[:space:]]*(tags:.*|- )['\"]?(v\*|\*|pilot-v\*)" .github/workflows/release.yml; then
+    fail "the release workflow's tag filter is too wide"
+fi
+echo "ok: the upstream tag stays out of command text, and only fork release names start a release"
+
+.agents/skills/upstream-sync/test-sync
 
 echo "Install layout checks passed"

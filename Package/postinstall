@@ -34,7 +34,8 @@ fi
 # PATH entry: the app's own folder, so `managedencryptionescrow <subcommand>`
 # runs the real binary with no link or wrapper in between. The payload ships
 # this file; writing it again repairs one that was edited or removed.
-if /bin/mkdir -p "${PATHS_FILE:h}" &&
+# Remove a link left under that name first, so the write lands on a file here.
+if /bin/mkdir -p "${PATHS_FILE:h}" && /bin/rm -f "${PATHS_FILE}" &&
    print -r -- "${APP_INSTALL_PATH}/Contents/MacOS" > "${PATHS_FILE}"; then
     /bin/chmod 644 "${PATHS_FILE}"
     /usr/sbin/chown root:wheel "${PATHS_FILE}"
@@ -126,6 +127,14 @@ app_can_escrow() {
 # and nothing else: anything beside it in /Library/Crypt stays, and so does
 # the folder.
 remove_legacy_checkin() {
+    # Never reach through a link: if /Library/Crypt is one, the file named
+    # here lives somewhere else and is not this package's to remove. A
+    # checkin that is itself a link is removed as the link, never its target,
+    # and nothing here is ever executed.
+    if [[ -L "${LEGACY_CHECKIN:h}" ]]; then
+        echo "WARNING: ${LEGACY_CHECKIN:h} is a symbolic link; nothing in it was removed"
+        return 0
+    fi
     [[ -e "${LEGACY_CHECKIN}" || -L "${LEGACY_CHECKIN}" ]] || return 0
     if [[ -d "${LEGACY_CHECKIN}" && ! -L "${LEGACY_CHECKIN}" ]]; then
         echo "WARNING: ${LEGACY_CHECKIN} is a folder; left in place"

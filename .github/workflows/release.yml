@@ -2,7 +2,12 @@ name: Release
 
 on:
   push:
-    tags: ['v*', 'pilot-v*']
+    # Only the fork's own release names, vYYYY.MM.DD.HHMM and
+    # pilot-vYYYY.MM.DD.HHMM. An upstream version tag such as 6.0.1, pushed to
+    # the fork as a reference, must never start a release build.
+    tags:
+      - 'v[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[0-9][0-9][0-9][0-9]'
+      - 'pilot-v[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[0-9][0-9][0-9][0-9]'
   workflow_dispatch:
     inputs:
       tag:
@@ -23,9 +28,44 @@ jobs:
     timeout-minutes: 30
 
     steps:
+      # A tag run goes on only for a fork release name. The trigger filter
+      # already says so; this fails loudly if the filter is ever loosened.
+      - name: Refuse a tag that is not a fork release
+        env:
+          REF: ${{ github.ref }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "$REF_TYPE" == tag ]] || exit 0
+          if ! [[ "$REF" == "refs/tags/$REF_NAME" && "$REF_NAME" =~ ^(pilot-)?v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{4}$ ]]; then
+            echo "::error::A release is built only from a vYYYY.MM.DD.HHMM or pilot-vYYYY.MM.DD.HHMM tag"
+            exit 1
+          fi
+
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
+      # A release is cut only from code that is on the fork's default branch:
+      # reviewed and merged. A tag on any other commit stops here.
+      - name: Refuse a tag that is not on the default branch
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          [[ "$REF_TYPE" == tag ]] || exit 0
+          [[ "$DEFAULT_BRANCH" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || { echo "::error::Unexpected default branch name"; exit 1; }
+          default_ref="refs/remotes/origin/$DEFAULT_BRANCH"
+          # The checkout is shallow; fetch the branch's whole history.
+          git fetch --no-tags --unshallow origin "+refs/heads/$DEFAULT_BRANCH:$default_ref" ||
+            git fetch --no-tags origin "+refs/heads/$DEFAULT_BRANCH:$default_ref"
+          commit=$(git rev-parse --verify 'HEAD^{commit}')
+          if ! git merge-base --is-ancestor "$commit" "$default_ref"; then
+            echo "::error::The tagged commit $commit is not on $DEFAULT_BRANCH"
+            exit 1
+          fi
+
       # Every macOS job builds with Xcode 27, which the app icons need: an older
       # actool drops their light and dark appearances. The xcode-27 image ships
       # it; stop here if it is gone rather than build with another Xcode.
@@ -82,15 +122,10 @@ jobs:
         id: upstream
         run: |
           set -euo pipefail
-          repository=$(plutil -extract repository raw -o - .agents/upstream.json)
-          tag=$(plutil -extract tag raw -o - .agents/upstream.json)
-          commit=$(plutil -extract commit raw -o - .agents/upstream.json)
-          if [[ -z "$repository" || -z "$tag" || ! "$commit" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::.agents/upstream.json must hold repository, tag and a full commit sha"
-            exit 1
-          fi
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "line=Upstream: $repository $tag (${commit:0:7})" >> "$GITHUB_OUTPUT"
+          # read-upstream.sh refuses any field outside a strict pattern, so
+          # the line holds only letters, digits and . _ - / ( ) : and spaces.
+          line=$(Package/read-upstream.sh line)
+          echo "line=$line" >> "$GITHUB_OUTPUT"
 
       # The complete Crypt package: the authorisation plugin, the Managed
       # Encryption Escrow app, whose one executable is the window, the
@@ -99,11 +134,14 @@ jobs:
       # daemons. Its build number comes from the tag, so it always sorts above
       # upstream's.
       - name: Build the unsigned Crypt package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          BUILD: ${{ steps.version.outputs.build }}
         run: |
           set -euo pipefail
           mkdir -p artifacts
-          Package/build-unsigned-pkg.sh "${{ steps.version.outputs.version }}" "${{ steps.version.outputs.build }}" artifacts
-          cd artifacts && shasum -a 256 "Crypt-${{ steps.version.outputs.version }}.pkg" > "Crypt-${{ steps.version.outputs.version }}.pkg.sha256"
+          Package/build-unsigned-pkg.sh "$VERSION" "$BUILD" artifacts
+          cd artifacts && shasum -a 256 "Crypt-${VERSION}.pkg" > "Crypt-${VERSION}.pkg.sha256"
 
       - uses: actions/upload-artifact@v4
         with:
