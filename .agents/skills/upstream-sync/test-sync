@@ -1,0 +1,94 @@
+#!/bin/bash
+# Tests the sync helper against throwaway repositories: a stand-in upstream,
+# a stand-in fork, and a clone whose remotes carry GitHub addresses that git
+# rewrites to those local folders. Nothing leaves the temporary folder and no
+# network is used.
+#
+# Usage: .agents/skills/upstream-sync/test-sync
+set -euo pipefail
+
+here="$(cd "$(dirname "$0")" && pwd -P)"
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+fail() { echo "FAIL: $*" >&2; exit 1; }
+g() { git -c user.name=test -c user.email=test@example.invalid -c init.defaultBranch=master -c advice.detachedHead=false "$@"; }
+
+# Upstream: release 6.0.1 (commit A), then release 6.1.0 (commit B).
+g init -q "$work/upstream"
+echo one > "$work/upstream/file"
+g -C "$work/upstream" add file
+g -C "$work/upstream" commit -q -m A
+a="$(g -C "$work/upstream" rev-parse HEAD)"
+g -C "$work/upstream" tag 6.0.1
+echo two > "$work/upstream/file"
+g -C "$work/upstream" commit -q -am B
+g -C "$work/upstream" tag 6.1.0
+# Tags an upstream could carry that must never pass for a release to push:
+# one shaped like the fork's own release names, on a commit the fork has
+# merged; and tags named like branches, on a commit the fork has not merged.
+g -C "$work/upstream" tag v2026.01.02.0304 "$a"
+g -C "$work/upstream" tag pilot-v2026.01.02.0304 "$a"
+g -C "$work/upstream" tag master
+g -C "$work/upstream" tag origin/master
+
+# The fork: upstream at 6.0.1 plus the skill, with no upstream tags yet.
+g clone -q --no-tags "$work/upstream" "$work/forkseed"
+g -C "$work/forkseed" reset -q --hard "$a"
+mkdir -p "$work/forkseed/.agents/skills/upstream-sync"
+cp "$here/sync" "$work/forkseed/.agents/skills/upstream-sync/sync"
+printf '{\n  "repository": "upstream-owner/crypt",\n  "default_branch": "master",\n  "tag": "6.0.1",\n  "commit": "%s"\n}\n' "$a" > "$work/forkseed/.agents/upstream.json"
+echo fork > "$work/forkseed/fork-only"
+g -C "$work/forkseed" add -A
+g -C "$work/forkseed" commit -q -m "fork work"
+g clone -q --bare "$work/forkseed" "$work/origin.git"
+
+# The clone a person works in. Its remotes name GitHub; git rewrites them.
+g clone -q "$work/origin.git" "$work/clone"
+c="$work/clone"
+g -C "$c" remote set-url origin https://github.com/fork-owner/crypt.git
+g -C "$c" config "url.$work/origin.git.insteadOf" https://github.com/fork-owner/crypt.git
+g -C "$c" config "url.$work/upstream.insteadOf" https://github.com/upstream-owner/crypt.git
+g -C "$c" config user.name test
+g -C "$c" config user.email test@example.invalid
+
+# gh is left out of PATH: the helper then relies on its address check alone.
+run() { (cd "$c" && PATH=/usr/bin:/bin "$c/.agents/skills/upstream-sync/sync" "$@"); }
+
+out="$(run status 2>/dev/null)" || fail "status failed: $out"
+grep -q "fork is 1 ahead of upstream and 1 behind" <<<"$out" || fail "status miscounted the distance: $out"
+grep -q "newest release tag is 6.1.0" <<<"$out" || fail "status did not find the newest upstream release"
+grep -Eq "^ +6\.0\.1  merged into origin/master; may be pushed" <<<"$out" || fail "a merged upstream release was not offered"
+grep -Eq "^ +6\.1\.0  not merged yet - do not push" <<<"$out" || fail "an unmerged upstream release was not held back"
+for odd in v2026.01.02.0304 pilot-v2026.01.02.0304 master origin/master; do
+    grep -Eq "^ +$odd  .*do not push" <<<"$out" || fail "$odd was not put in the do-not-push group: $out"
+done
+if grep -E "may be pushed" <<<"$out" | grep -vq "6\.0\.1  merged"; then fail "something other than 6.0.1 was offered for pushing: $out"; fi
+echo "ok: status offers only a merged upstream version tag; unmerged, date-shaped and branch-named tags are do-not-push"
+
+[[ -z "$(g -C "$c" for-each-ref refs/tags)" ]] || fail "upstream tags landed in refs/tags"
+[[ -n "$(g -C "$c" for-each-ref refs/upstream-tags/6.1.0)" ]] || fail "upstream tags were not fetched into refs/upstream-tags"
+[[ "$(g -C "$c" config remote.upstream.pushurl)" == no-push://* ]] || fail "the upstream remote can be pushed to"
+if g -C "$c" push -q upstream HEAD:refs/heads/x 2>/dev/null; then fail "a push to upstream went through"; fi
+echo "ok: upstream tags stay out of refs/tags, and upstream cannot be pushed to"
+
+for bad in v2026.01.02.0304 pilot-v2026.01.02.0304 master origin/master HEAD 'v1; touch x' 'a b' "a'b" ''; do
+    if run start "$bad" >/dev/null 2>&1; then fail "start accepted: $bad"; fi
+done
+[[ -z "$(g -C "$c" for-each-ref refs/heads/sync)" ]] || fail "a refused start still created a branch"
+echo "ok: start refuses fork-release-shaped, branch-named and malformed tags"
+
+out="$(run start 6.1.0 2>/dev/null)" || fail "start 6.1.0 failed: $out"
+grep -q "Merged 6.1.0" <<<"$out" || fail "start did not merge the upstream release: $out"
+wt="$c/.worktrees/sync-upstream-6.1.0"
+[[ "$(g -C "$wt" symbolic-ref --short HEAD)" == sync/upstream-6.1.0 ]] || fail "start did not create the sync branch"
+[[ "$(cat "$wt/file")" == two && -f "$wt/fork-only" ]] || fail "the merge did not carry upstream's change onto the fork's work"
+[[ "$(g --git-dir="$work/origin.git" for-each-ref | wc -l | tr -d ' ')" == 1 ]] || fail "something was pushed to origin"
+[[ "$(g -C "$work/upstream" for-each-ref refs/heads | wc -l | tr -d ' ')" == 1 ]] || fail "something was pushed to upstream"
+echo "ok: start merges an upstream release in a worktree and pushes nothing"
+
+# origin must not be upstream itself.
+g -C "$c" remote set-url origin https://github.com/upstream-owner/crypt.git
+if run status >/dev/null 2>&1; then fail "the helper ran with origin set to upstream"; fi
+echo "ok: the helper refuses when origin is upstream"
+
+echo "Sync helper tests passed"

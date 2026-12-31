@@ -1,0 +1,235 @@
+#!/bin/bash
+# Helper for the upstream-sync skill. Uses only git and gh.
+#
+#   sync status        how far the fork and upstream are apart, the upstream
+#                      release the fork records, the newest upstream release,
+#                      which upstream tags may be pushed to the fork and
+#                      which are not merged yet, and the upstream files the
+#                      fork modifies
+#   sync start <tag>   create .worktrees/sync-upstream-<tag> on a new branch
+#                      sync/upstream-<tag> from the fork's default branch and
+#                      try to merge the upstream tag, printing the conflicts
+#
+# It fetches from upstream and never pushes anywhere. It refuses to run when
+# `origin` is not a fork of the upstream repository.
+set -euo pipefail
+
+usage() { sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'; }
+die() { echo "sync: $*" >&2; exit 1; }
+
+command -v git >/dev/null || die "git is not installed"
+here="$(cd "$(dirname "$0")" && pwd -P)"
+# The main checkout, also when this runs from inside a worktree.
+common="$(git -C "$here" rev-parse --path-format=absolute --git-common-dir)"
+repo="$(dirname "$common")"
+record="$(git -C "$here" rev-parse --show-toplevel)/.agents/upstream.json"
+[[ -f "$record" && ! -L "$record" ]] || die "$record is missing"
+
+# upstream.json is flat JSON with string values; read one by key.
+field() {
+    sed -n "s/^[[:space:]]*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$record" | head -1
+}
+UPSTREAM_REPO="$(field repository)"
+UPSTREAM_BRANCH="$(field default_branch)"
+RECORDED_TAG="$(field tag)"
+RECORDED_COMMIT="$(field commit)"
+
+# Every value that reaches a ref name, a remote URL or a message is checked
+# first: a name starts with a letter or digit and holds only letters, digits,
+# dot, underscore and hyphen, 64 at most. Anything else stops the helper.
+NAME='^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$'
+# Upstream's release tags are plain version numbers, such as 6.0.1. The
+# fork's own release tags start with v or pilot-v and never match this, and
+# neither does a tag named like a branch.
+UPSTREAM_VERSION='^[0-9]+(\.[0-9]+){1,3}(-[A-Za-z0-9.]+)?$'
+valid_name() { [[ "$1" =~ $NAME && "$1" != *..* && "$1" != *.lock ]]; }
+valid_slug() { [[ "$1" == */* ]] && valid_name "${1%%/*}" && valid_name "${1#*/}"; }
+# The fork's own release names. An upstream tag shaped like one is never
+# treated as an upstream release: pushed to the fork it would start a release.
+FORK_RELEASE='^(pilot-)?v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{4}$'
+valid_upstream_tag() { valid_name "$1" && ! [[ "$1" =~ $FORK_RELEASE ]] && [[ "$1" =~ $UPSTREAM_VERSION ]]; }
+
+valid_slug "$UPSTREAM_REPO" || die "$record: repository must be <owner>/<name> in letters, digits, dot, underscore and hyphen"
+valid_name "$UPSTREAM_BRANCH" || die "$record: default_branch is not a plain branch name"
+valid_upstream_tag "$RECORDED_TAG" || die "$record: tag is not an upstream version tag such as 6.0.1"
+[[ "$RECORDED_COMMIT" =~ ^[0-9a-f]{40}$ ]] || die "$record: commit must be a full 40-character lowercase hex sha"
+
+# Refs are always written in full, so a tag or branch that upstream names like
+# one of the fork's refs can never be picked up in its place. Upstream's tags
+# are fetched into their own namespace and never into refs/tags.
+UPSTREAM_HEAD="refs/remotes/upstream/$UPSTREAM_BRANCH"
+TAG_SPACE="refs/upstream-tags"
+ORIGIN_HEAD=""
+ORIGIN_SLUG=""
+
+# owner/name from an https or ssh GitHub URL.
+slug() {
+    local url="${1%.git}"
+    url="${url#*github.com[:/]}"
+    printf '%s\n' "$url"
+}
+same_repo() { [[ "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" == "$(printf '%s' "$2" | tr '[:upper:]' '[:lower:]')" ]]; }
+
+# origin must be the fork: not upstream itself and, when gh can tell, a
+# repository whose parent is upstream.
+check_origin() {
+    local origin_url origin_slug parent
+    origin_url="$(git -C "$repo" config --get remote.origin.url 2>/dev/null)" || die "there is no origin remote"
+    origin_slug="$(slug "$origin_url")"
+    valid_slug "$origin_slug" || die "origin is not a GitHub repository address this helper understands"
+    same_repo "$origin_slug" "$UPSTREAM_REPO" && die "origin is $UPSTREAM_REPO itself; run this in a clone of the fork"
+    if command -v gh >/dev/null && parent="$(gh repo view "$origin_slug" --json parent --jq '.parent.owner.login + "/" + .parent.name' 2>/dev/null)"; then
+        same_repo "$parent" "$UPSTREAM_REPO" || die "origin ($origin_slug) is not a fork of $UPSTREAM_REPO"
+    else
+        echo "note: gh could not confirm that origin is a fork of $UPSTREAM_REPO; continuing on the URL check alone" >&2
+    fi
+    ORIGIN_SLUG="$origin_slug"
+}
+
+# The upstream remote is fetch-only: its push URL is set to a value git
+# cannot push to, so a stray `git push upstream` fails. Its branch and its
+# tags are fetched by explicit refspec, with tag following off.
+fetch_remotes() {
+    local url="https://github.com/$UPSTREAM_REPO.git" current head branch
+    if current="$(git -C "$repo" config --get remote.upstream.url 2>/dev/null)"; then
+        same_repo "$(slug "$current")" "$UPSTREAM_REPO" || die "the upstream remote points at $current, not $UPSTREAM_REPO"
+    else
+        git -C "$repo" remote add -- upstream "$url"
+    fi
+    git -C "$repo" remote set-url --push upstream "no-push://upstream-is-fetch-only"
+    git -C "$repo" fetch --quiet --no-tags --prune upstream \
+        "+refs/heads/$UPSTREAM_BRANCH:$UPSTREAM_HEAD" "+refs/tags/*:$TAG_SPACE/*"
+
+    head="$(git -C "$repo" symbolic-ref --quiet refs/remotes/origin/HEAD 2>/dev/null || true)"
+    head="${head:-refs/remotes/origin/master}"
+    branch="${head#refs/remotes/origin/}"
+    [[ "$head" == "refs/remotes/origin/$branch" ]] && valid_name "$branch" ||
+        die "origin's default branch is not a plain branch name"
+    git -C "$repo" fetch --quiet --no-tags origin "+refs/heads/$branch:refs/remotes/origin/$branch"
+    ORIGIN_HEAD="refs/remotes/origin/$branch"
+    git -C "$repo" rev-parse -q --verify "$UPSTREAM_HEAD^{commit}" >/dev/null || die "could not fetch $UPSTREAM_REPO $UPSTREAM_BRANCH"
+    git -C "$repo" rev-parse -q --verify "$ORIGIN_HEAD^{commit}" >/dev/null || die "could not fetch origin $branch"
+}
+
+# Upstream's release tags: version-numbered tags reachable from its default
+# branch, read from their own namespace.
+upstream_tags() {
+    local name
+    git -C "$repo" for-each-ref --merged "$UPSTREAM_HEAD" --format='%(refname)' "$TAG_SPACE/" |
+        while IFS= read -r name; do
+            name="${name#"$TAG_SPACE"/}"
+            if valid_upstream_tag "$name"; then printf '%s\n' "$name"; fi
+        done | sort -V
+}
+
+# Every tag upstream has, whatever its name, for reporting only.
+every_upstream_tag() {
+    git -C "$repo" for-each-ref --format='%(refname)' "$TAG_SPACE/" | sed "s#^$TAG_SPACE/##"
+}
+
+# The commit an upstream tag names, or nothing. The gate for everything a tag
+# is used for: only a version-numbered name, only from the upstream namespace.
+upstream_tag_commit() {
+    valid_upstream_tag "$1" || return 1
+    git -C "$repo" rev-parse -q --verify "$TAG_SPACE/$1^{commit}" 2>/dev/null
+}
+
+status() {
+    check_origin
+    fetch_remotes
+    local ahead behind latest missing commit t short="${ORIGIN_HEAD#refs/remotes/}"
+    read -r behind ahead < <(git -C "$repo" rev-list --left-right --count "$UPSTREAM_HEAD...$ORIGIN_HEAD" --)
+    latest="$(upstream_tags | tail -1)"
+
+    echo "Fork:      $ORIGIN_SLUG ($short)"
+    echo "Upstream:  $UPSTREAM_REPO (upstream/$UPSTREAM_BRANCH)"
+    echo "Commits:   fork is $ahead ahead of upstream and $behind behind"
+    echo "Recorded:  $RECORDED_TAG (${RECORDED_COMMIT:0:7}) in .agents/upstream.json"
+    if git -C "$repo" merge-base --is-ancestor "$RECORDED_COMMIT" "$ORIGIN_HEAD" 2>/dev/null; then
+        echo "           that commit is contained in $short"
+    else
+        echo "           WARNING: that commit is not contained in $short"
+    fi
+    if [[ "$(upstream_tag_commit "$RECORDED_TAG" || true)" != "$RECORDED_COMMIT" ]]; then
+        echo "           WARNING: upstream's tag $RECORDED_TAG does not point at the recorded commit"
+    fi
+    echo "Latest:    upstream's newest release tag is ${latest:-unknown}"
+    if [[ -n "$latest" && "$latest" != "$RECORDED_TAG" ]]; then
+        echo "           an update is available: $0 start $latest"
+    fi
+
+    # An upstream tag belongs in the fork only once the code it names is in
+    # the fork's default branch: a tag for code nobody merged would look
+    # reviewed. This only reports; it never pushes.
+    missing="$(comm -23 <(every_upstream_tag | sort) <(git -C "$repo" ls-remote --tags origin | sed -n 's#.*refs/tags/##p' | grep -v '\^{}$' | sort) || true)"
+    if [[ -z "$missing" ]]; then
+        echo "Tags:      every upstream release tag is in the fork"
+    else
+        echo "Tags:      upstream release tags that are not in the fork:"
+        while IFS= read -r t; do
+            if ! valid_upstream_tag "$t"; then
+                echo "             $(printf '%q' "$t")  not an upstream version tag - do not push"
+            elif commit="$(upstream_tag_commit "$t")" && git -C "$repo" merge-base --is-ancestor "$commit" "$ORIGIN_HEAD" 2>/dev/null; then
+                echo "             $t  merged into $short; may be pushed to origin only:"
+                echo "               git push origin $TAG_SPACE/$t:refs/tags/$t"
+            else
+                echo "             $t  not merged yet - do not push"
+            fi
+        done <<<"$missing"
+    fi
+
+    echo
+    echo "Upstream files the fork modifies (a merge can conflict here):"
+    git -C "$repo" diff --name-only --diff-filter=M "$UPSTREAM_HEAD" "$ORIGIN_HEAD" -- | sed 's/^/  /'
+    echo
+    echo "Upstream files the fork no longer has: $(git -C "$repo" diff --name-only --diff-filter=D "$UPSTREAM_HEAD" "$ORIGIN_HEAD" -- | wc -l | tr -d ' ')"
+    echo "(the original Go and Bazel implementation; an upstream change there is ported by hand)"
+}
+
+start() {
+    local tag="${1:-}" branch worktree commit conflicts
+    [[ -n "$tag" ]] || die "usage: sync start <upstream tag>"
+    # Checked before anything else: the tag becomes part of a branch name, a
+    # folder name and a ref. A name like a branch (master, origin/master) or
+    # like a fork release (v2026...) is not an upstream version and stops here.
+    valid_name "$tag" || die "not a tag name: only letters, digits, dot, underscore and hyphen, starting with a letter or digit"
+    valid_upstream_tag "$tag" || die "$tag is not an upstream version tag such as 6.0.1"
+    check_origin
+    fetch_remotes
+    commit="$(upstream_tag_commit "$tag")" || die "upstream has no tag $tag; see: $0 status"
+    git -C "$repo" merge-base --is-ancestor "$commit" "$UPSTREAM_HEAD" ||
+        die "$tag is not a release on upstream's $UPSTREAM_BRANCH branch"
+
+    branch="sync/upstream-$tag"
+    worktree="$repo/.worktrees/sync-upstream-$tag"
+    [[ ! -e "$worktree" ]] || die "$worktree already exists"
+    git -C "$repo" rev-parse -q --verify "refs/heads/$branch" >/dev/null && die "the branch $branch already exists"
+
+    git -C "$repo" worktree add --quiet -b "$branch" -- "$worktree" "$ORIGIN_HEAD"
+    echo "Created $worktree on $branch from ${ORIGIN_HEAD#refs/remotes/}"
+
+    if git -C "$worktree" merge-base --is-ancestor "$commit" HEAD; then
+        echo "The fork already contains $tag: there is nothing to merge."
+        echo "If upstream.json does not record $tag yet, update it on this branch."
+        return 0
+    fi
+
+    if git -C "$worktree" merge --no-commit --no-ff -m "Merge upstream $tag" -- "$commit" >/dev/null 2>&1; then
+        echo "Merged $tag (${commit:0:7}) without conflicts. The merge is staged, not committed."
+    else
+        conflicts="$(git -C "$worktree" diff --name-only --diff-filter=U --)"
+        echo "Merging $tag (${commit:0:7}) stopped on conflicts:"
+        printf '%s\n' "$conflicts" | sed 's/^/  /'
+    fi
+    echo
+    echo "Next, in $worktree: resolve, port what the merge cannot carry, update"
+    echo ".agents/upstream.json, test, commit, and open a pull request against the fork."
+    echo "Nothing was pushed."
+}
+
+case "${1:-}" in
+    status) status ;;
+    start) shift; start "$@" ;;
+    -h|--help|help|"") usage ;;
+    *) usage >&2; exit 2 ;;
+esac

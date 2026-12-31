@@ -39,39 +39,98 @@ let managedEscrowAppPath = "/Applications/Utilities/Managed Encryption Escrow.ap
 let managedEscrowBundleID = "com.grahamgilbert.crypt.gui"
 let checkinSigningIdentifier = "checkin"
 
-private func developerIDTeam(at path: String, bundleIdentifier: String?) -> String? {
-  let developerID = "anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
-  let signingRequirement = "identifier \"\(checkinSigningIdentifier)\" and " + developerID
-  let expression = bundleIdentifier.map {
-    signingRequirement + " and info[CFBundleIdentifier] = \"\($0)\""
-  } ?? signingRequirement
+private let developerIDRequirement =
+  "anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
+
+/// The Developer ID team that signed the code at `path`, or nil. The code is
+/// validated strictly, on every architecture and through its nested code,
+/// against an explicit requirement, and then validated again with the team
+/// pinned in that requirement: the team is never taken on the word of signing
+/// information that was not checked.
+private func validatedDeveloperIDTeam(at path: String, identifier: String?, bundleIdentifier: String?) -> String? {
+  var clauses = [developerIDRequirement]
+  if let identifier { clauses.insert("identifier \"\(identifier)\"", at: 0) }
+  if let bundleIdentifier { clauses.append("info[CFBundleIdentifier] = \"\(bundleIdentifier)\"") }
+  let expression = clauses.joined(separator: " and ")
+  let flags = SecCSFlags(rawValue: kSecCSStrictValidate | kSecCSCheckAllArchitectures | kSecCSCheckNestedCode)
+
   var requirement: SecRequirement?
   var code: SecStaticCode?
   let url = URL(fileURLWithPath: path)
   guard SecRequirementCreateWithString(expression as CFString, [], &requirement) == errSecSuccess,
         SecStaticCodeCreateWithPath(url as CFURL, [], &code) == errSecSuccess,
         let code, let requirement,
-        SecStaticCodeCheckValidity(code, SecCSFlags(rawValue: kSecCSStrictValidate), requirement) == errSecSuccess else {
+        SecStaticCodeCheckValidity(code, flags, requirement) == errSecSuccess else {
     return nil
   }
   var info: CFDictionary?
   guard SecCodeCopySigningInformation(code, SecCSFlags(rawValue: kSecCSSigningInformation), &info) == errSecSuccess,
         let team = (info as? [String: Any])?[kSecCodeInfoTeamIdentifier as String] as? String,
-        !team.isEmpty else {
+        !team.isEmpty, team.count <= 32,
+        team.unicodeScalars.allSatisfy({ $0.isASCII && CharacterSet.alphanumerics.contains($0) }) else {
+    return nil
+  }
+  var pinned: SecRequirement?
+  let pinnedExpression = expression + " and certificate leaf[subject.OU] = \"\(team)\""
+  guard SecRequirementCreateWithString(pinnedExpression as CFString, [], &pinned) == errSecSuccess,
+        let pinned, SecStaticCodeCheckValidity(code, flags, pinned) == errSecSuccess else {
     return nil
   }
   return team
 }
 
-/// Keep the current readers and grant the successor access only when it
-/// shares the legacy reader's Developer ID signing team.
+/// The team of a recovery-key reader: code signed with the checkin signing
+/// identifier and, for the app, its bundle identifier.
+private func developerIDTeam(at path: String, bundleIdentifier: String?) -> String? {
+  validatedDeveloperIDTeam(at: path, identifier: checkinSigningIdentifier, bundleIdentifier: bundleIdentifier)
+}
+
+/// The file this code was loaded from: the authorization plugin's executable
+/// when the plugin is storing a key at the login window, the app's executable
+/// when its command line is. The process's own identity is not used, because
+/// the plugin runs inside a host process that Apple signs.
+private func runningCodePath() -> String? {
+  var info = Dl_info()
+  guard dladdr(#dsohandle, &info) != 0, let name = info.dli_fname else { return nil }
+  let path = URL(fileURLWithPath: String(cString: name)).resolvingSymlinksInPath()
+  // An executable inside a bundle is validated as its bundle.
+  let macOS = path.deletingLastPathComponent()
+  let contents = macOS.deletingLastPathComponent()
+  if macOS.lastPathComponent == "MacOS", contents.lastPathComponent == "Contents" {
+    return contents.deletingLastPathComponent().path
+  }
+  return path.path
+}
+
+/// The Developer ID team of the code that is granting access, or nil when it
+/// is unsigned, ad hoc signed or a development build.
+private func runningCodeDeveloperIDTeam() -> String? {
+  guard let path = runningCodePath() else { return nil }
+  return validatedDeveloperIDTeam(at: path, identifier: nil, bundleIdentifier: nil)
+}
+
+/// Keep the configured readers and add the Managed Encryption Escrow app, the
+/// one executable the package installs, to the default policy. The default
+/// policy still names the checkin path earlier builds installed, so that entry
+/// is what marks it. The app is added only when it carries a valid Developer
+/// ID signature, with the checkin signing identifier and the app's bundle
+/// identifier, from the same team as the code granting the access: the
+/// installed authorization plugin, or the app itself. The app's folder can be
+/// changed by an administrator, so its own signature is not enough. While a
+/// Mac still has the old checkin binary, that must share the team as well.
+/// Code with no Developer ID team of its own never adds the app. A custom
+/// policy that leaves out the checkin path is not touched.
 func recoveryKeyReaders(
-  configured: [String], signingTeam: (String, String?) -> String? = developerIDTeam(at:bundleIdentifier:)
+  configured: [String], signingTeam: (String, String?) -> String? = developerIDTeam(at:bundleIdentifier:),
+  runningCodeTeam: () -> String? = runningCodeDeveloperIDTeam,
+  fileExists: (String) -> Bool = { FileManager.default.fileExists(atPath: $0) }
 ) -> [String] {
   guard #available(macOS 14, *), configured.contains(legacyCheckinPath),
         !configured.contains(managedEscrowAppPath),
-        let legacyTeam = signingTeam(legacyCheckinPath, nil),
-        signingTeam(managedEscrowAppPath, managedEscrowBundleID) == legacyTeam else { return configured }
+        let grantingTeam = runningCodeTeam(),
+        let appTeam = signingTeam(managedEscrowAppPath, managedEscrowBundleID),
+        appTeam == grantingTeam else { return configured }
+  if fileExists(legacyCheckinPath), signingTeam(legacyCheckinPath, nil) != appTeam { return configured }
   return configured + [managedEscrowAppPath]
 }
 

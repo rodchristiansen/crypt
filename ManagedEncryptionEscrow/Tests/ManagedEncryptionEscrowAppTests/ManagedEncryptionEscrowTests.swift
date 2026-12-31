@@ -14,7 +14,7 @@ import ManagedEncryptionEscrowXPC
     }
 
     @Test func consoleLevels() {
-        #expect(LineLevel.classify("ERROR: Refusing to run checkin: /Library/Crypt/checkin does not exist") == .error)
+        #expect(LineLevel.classify("ERROR: Escrow now needs an administrator.") == .error)
         #expect(LineLevel.classify("WARN: Run stopped by user.") == .warning)
         #expect(LineLevel.classify("FileVault:            on") == .info)
     }

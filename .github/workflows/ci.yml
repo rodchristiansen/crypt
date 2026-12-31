@@ -56,8 +56,10 @@ jobs:
       - name: Test
         run: swift test --skip-build
 
-      - name: Build the arm64 checkin binary
-        run: MACOSX_DEPLOYMENT_TARGET=13.0 swift build -c release --arch arm64 --product checkin
+      # The package installs one executable, the one inside Managed Encryption
+      # Escrow.app, and puts it on PATH through /etc/paths.d/crypt.
+      - name: Check the install layout
+        run: Package/check-layout.sh
 
       - name: Build the authorization plugin
         run: |

@@ -7,6 +7,43 @@ Go into a SwiftPM executable that shares the `CryptCore` sources with the
 authorization plugin, so the keychain, preference and FileVault handling exists
 once rather than twice in two languages. The Go and Bazel trees are gone.
 
+### Install layout
+- The package installs one app and one executable:
+  `/Applications/Utilities/Managed Encryption Escrow.app/Contents/MacOS/managedencryptionescrow`
+  is the scheduled escrow run, the command line client, the window and its
+  helper. `/Library/Crypt/checkin` is no longer installed in any form, and an
+  upgrade removes the one an earlier build left. Anything else in
+  `/Library/Crypt` is left alone.
+- `/etc/paths.d/crypt` puts the app's `Contents/MacOS` folder on `PATH`. There
+  is no link to the executable anywhere. Every `checkin <subcommand>` is now
+  `managedencryptionescrow <subcommand>`, with the same arguments and exit
+  codes.
+- The authorization plugin, the launchd labels, the bundle identifiers and the
+  package identifier are unchanged.
+- The package now needs macOS 14, which the app's executable requires. On
+  macOS 13 the installer refuses and the build already on the Mac stays.
+- `make dist`, the upstream luggage build that no release of this fork uses,
+  is unchanged and still stages a `checkin` binary; build the package with
+  `Package/build-unsigned-pkg.sh`.
+- The default `AppsAllowedToReadKey` policy grants the app access to a new
+  recovery key when the app carries a valid Developer ID signature from the
+  same team as the code storing the key (the authorization plugin, or the app
+  itself), and no longer needs a `checkin` binary on disk to compare it with.
+  While an old `checkin` is still present it must share that team too. Code
+  with no Developer ID team of its own never adds the app.
+- The postinstall proves the app is signed by the installed authorization
+  plugin's team before it runs the app for anything, and refuses to move the
+  schedule onto an app that cannot read the System Keychain item. It also
+  refuses a log folder that is a link or not a folder.
+- A release publishes the package only; the loose `checkin` binary is no
+  longer attached.
+
+### Upstream reference
+- `.agents/upstream.json` records the upstream release the fork is based on.
+  The app's `Info.plist` carries it as `UpstreamVersion`, and a release's notes
+  open with `Upstream: grahamgilbert/crypt <tag> (<short sha>)`. A release is
+  titled `Crypt <version>`.
+
 ### Fixes
 - In keychain mode, a recovery key that an older version left in its output
   file is sent when the keychain holds none. The file is removed only after the

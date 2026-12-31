@@ -2,7 +2,7 @@
 //  HelperCommandRunner.swift
 //  ManagedEncryptionEscrowHelper
 //
-//  Implements the XPC protocol: runs checkin in a fixed mode with output
+//  Implements the XPC protocol: runs the escrow engine in a fixed mode with output
 //  streaming, and writes Crypt's system-level preferences once an
 //  administrator has authorised the change.
 //
@@ -15,7 +15,6 @@ import CryptCheckin
 final class HelperCommandRunner: NSObject, HelperXPCProtocol, @unchecked Sendable {
     private let connection: NSXPCConnection
     private let runLock = NSLock()
-    private var process: Process?
     private var managedRun: Task<Void, Never>?
 
     private static var domain: CFString { EscrowConstants.preferenceDomain as CFString }
@@ -67,29 +66,12 @@ final class HelperCommandRunner: NSObject, HelperXPCProtocol, @unchecked Sendabl
             return
         }
         runLock.withLock {
-            guard process == nil, managedRun == nil else {
+            guard managedRun == nil else {
                 clientProxy?.didEncounterError("A run is already in progress.")
                 return
             }
-            if runMode == .checkAuthMechs || Self.hasBundledSchedule {
-                runBundled(runMode)
-            } else {
-                runLegacy(runMode, clientProxy: clientProxy)
-            }
+            runBundled(runMode)
         }
-    }
-
-    private static var hasBundledSchedule: Bool {
-        let path = "/Library/LaunchDaemons/com.grahamgilbert.crypt.plist"
-        guard untrustedPathProblem(path) == nil,
-              let data = FileManager.default.contents(atPath: path) else { return false }
-        return usesBundledSchedule(data)
-    }
-
-    static func usesBundledSchedule(_ data: Data) -> Bool {
-        guard let job = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
-              let arguments = job["ProgramArguments"] as? [String] else { return false }
-        return arguments == ["/Applications/Utilities/Managed Encryption Escrow.app/Contents/MacOS/managedencryptionescrow", "--cli"]
     }
 
     private func runBundled(_ mode: RunMode) {
@@ -117,92 +99,6 @@ final class HelperCommandRunner: NSObject, HelperXPCProtocol, @unchecked Sendabl
         }
     }
 
-    private func runLegacy(_ runMode: RunMode, clientProxy: HelperXPCClientProtocol?) {
-        let executable = EscrowConstants.checkinExecutablePath
-        if let problem = Self.untrustedPathProblem(executable) {
-            clientProxy?.didEncounterError("Refusing to run checkin: \(problem)")
-            clientProxy?.runDidComplete(success: false, exitCode: -1)
-            return
-        }
-
-        let task = Process()
-        task.executableURL = URL(fileURLWithPath: executable)
-        task.arguments = runMode.arguments
-        task.standardInput = FileHandle.nullDevice
-        // A minimal environment: checkin reads CRYPT_* variables ahead of its
-        // preferences, so the helper's own environment is never passed on.
-        task.environment = [
-            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
-        ]
-
-        // checkin writes with print(), which a pipe makes fully buffered, so a
-        // run's report would arrive only at exit, or not at all when checkin
-        // exits through an error. A pseudo-terminal keeps it line-buffered.
-        var primary: Int32 = -1
-        var secondary: Int32 = -1
-        guard openpty(&primary, &secondary, nil, nil, nil) == 0 else {
-            clientProxy?.didEncounterError("Could not open a terminal for checkin's output.")
-            clientProxy?.runDidComplete(success: false, exitCode: -1)
-            return
-        }
-        let primaryFD = primary
-        let secondaryHandle = FileHandle(fileDescriptor: secondary, closeOnDealloc: true)
-        task.standardOutput = secondaryHandle
-        task.standardError = secondaryHandle
-
-        process = task
-
-        let send: @Sendable (String) -> Void = { text in
-            for line in TerminalOutput.lines(text) {
-                clientProxy?.didReceiveOutput(RecoveryKeyRedactor.redact(line))
-            }
-        }
-
-        // Read until the terminal closes: read() returns 0 or fails with EIO
-        // once checkin and the helper's copy of the secondary end are gone.
-        let drained = DispatchGroup()
-        drained.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
-            var pending = Data()
-            var buffer = [UInt8](repeating: 0, count: 4096)
-            while true {
-                let count = read(primaryFD, &buffer, buffer.count)
-                if count <= 0 { break }
-                pending.append(contentsOf: buffer[0..<count])
-                if let newline = pending.lastIndex(of: UInt8(ascii: "\n")) {
-                    let complete = pending[...newline]
-                    pending.removeSubrange(...newline)
-                    send(String(decoding: complete, as: UTF8.self))
-                }
-            }
-            if !pending.isEmpty { send(String(decoding: pending, as: UTF8.self)) }
-            close(primaryFD)
-            drained.leave()
-        }
-
-        task.terminationHandler = { [weak self] proc in
-            drained.notify(queue: .global()) {
-                guard let self else { return }
-                self.runLock.withLock {
-                    self.process = nil
-                    let exitCode = proc.terminationStatus
-                    clientProxy?.runDidComplete(success: exitCode == 0, exitCode: exitCode)
-                }
-            }
-        }
-
-        do {
-            try task.run()
-            // The child holds its own copy; closing ours lets the reader see EOF.
-            try? secondaryHandle.close()
-        } catch {
-            try? secondaryHandle.close()
-            clientProxy?.didEncounterError("Failed to launch checkin: \(error.localizedDescription)")
-            clientProxy?.runDidComplete(success: false, exitCode: -1)
-            process = nil
-        }
-    }
-
     func stop() {
         cancelActiveRun()
     }
@@ -210,32 +106,6 @@ final class HelperCommandRunner: NSObject, HelperXPCProtocol, @unchecked Sendabl
     func cancelActiveRun() {
         runLock.withLock {
             managedRun?.cancel()
-            if let process, process.isRunning { process.terminate() }
-        }
-    }
-
-    /// Root runs only a binary that root alone can change: the file and every
-    /// directory above it must be root-owned and not group- or world-writable,
-    /// and none of them a symlink. Returns the reason when that does not hold.
-    static func untrustedPathProblem(_ path: String) -> String? {
-        var current = URL(fileURLWithPath: path).standardized.path
-        while true {
-            var info = stat()
-            guard lstat(current, &info) == 0 else {
-                return "\(current) does not exist"
-            }
-            if (info.st_mode & S_IFMT) == S_IFLNK {
-                return "\(current) is a symbolic link"
-            }
-            if info.st_uid != 0 {
-                return "\(current) is not owned by root"
-            }
-            if info.st_mode & (S_IWGRP | S_IWOTH) != 0 {
-                return "\(current) is writable by users other than root"
-            }
-            if current == "/" { return nil }
-            current = (current as NSString).deletingLastPathComponent
-            if current.isEmpty { current = "/" }
         }
     }
 

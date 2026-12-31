@@ -2,7 +2,12 @@ name: Release
 
 on:
   push:
-    tags: ['v*', 'pilot-v*']
+    # Only the fork's own release names, vYYYY.MM.DD.HHMM and
+    # pilot-vYYYY.MM.DD.HHMM. An upstream version tag such as 6.0.1, pushed to
+    # the fork as a reference, must never start a release build.
+    tags:
+      - 'v[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[0-9][0-9][0-9][0-9]'
+      - 'pilot-v[0-9][0-9][0-9][0-9].[0-9][0-9].[0-9][0-9].[0-9][0-9][0-9][0-9]'
   workflow_dispatch:
     inputs:
       tag:
@@ -18,14 +23,49 @@ permissions:
 
 jobs:
   build:
-    name: Build the arm64 checkin binary
+    name: Build the Crypt package
     runs-on: xcode-27
     timeout-minutes: 30
 
     steps:
+      # A tag run goes on only for a fork release name. The trigger filter
+      # already says so; this fails loudly if the filter is ever loosened.
+      - name: Refuse a tag that is not a fork release
+        env:
+          REF: ${{ github.ref }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          [[ "$REF_TYPE" == tag ]] || exit 0
+          if ! [[ "$REF" == "refs/tags/$REF_NAME" && "$REF_NAME" =~ ^(pilot-)?v[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]{4}$ ]]; then
+            echo "::error::A release is built only from a vYYYY.MM.DD.HHMM or pilot-vYYYY.MM.DD.HHMM tag"
+            exit 1
+          fi
+
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
+      # A release is cut only from code that is on the fork's default branch:
+      # reviewed and merged. A tag on any other commit stops here.
+      - name: Refuse a tag that is not on the default branch
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          [[ "$REF_TYPE" == tag ]] || exit 0
+          [[ "$DEFAULT_BRANCH" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]] || { echo "::error::Unexpected default branch name"; exit 1; }
+          default_ref="refs/remotes/origin/$DEFAULT_BRANCH"
+          # The checkout is shallow; fetch the branch's whole history.
+          git fetch --no-tags --unshallow origin "+refs/heads/$DEFAULT_BRANCH:$default_ref" ||
+            git fetch --no-tags origin "+refs/heads/$DEFAULT_BRANCH:$default_ref"
+          commit=$(git rev-parse --verify 'HEAD^{commit}')
+          if ! git merge-base --is-ancestor "$commit" "$default_ref"; then
+            echo "::error::The tagged commit $commit is not on $DEFAULT_BRANCH"
+            exit 1
+          fi
+
       # Every macOS job builds with Xcode 27, which the app icons need: an older
       # actool drops their light and dark appearances. The xcode-27 image ships
       # it; stop here if it is gone rather than build with another Xcode.
@@ -52,16 +92,8 @@ jobs:
       - name: Test
         run: swift test
 
-      - name: Build
-        run: MACOSX_DEPLOYMENT_TARGET=13.0 swift build -c release --arch arm64 --product checkin
-
-      - name: Stage the artifact
-        run: |
-          mkdir -p artifacts
-          bin=$(MACOSX_DEPLOYMENT_TARGET=13.0 swift build -c release --arch arm64 --product checkin --show-bin-path)
-          cp "$bin/checkin" artifacts/checkin
-          lipo -info artifacts/checkin
-          shasum -a 256 artifacts/checkin | tee artifacts/checkin.sha256
+      - name: Check the install layout
+        run: Package/check-layout.sh
 
       - name: Derive the version from the tag
         id: version
@@ -83,37 +115,63 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "build=${version//./}" >> "$GITHUB_OUTPUT"
 
-      # The complete Crypt package: the authorisation plugin, checkin, its
-      # LaunchDaemon, the Managed Encryption Escrow window with its helper and
-      # the helper's LaunchDaemon, and the scripts that register the login
-      # mechanisms and load the helper. Its build number comes from the tag,
-      # so it always sorts above upstream's.
-      - name: Build the unsigned Crypt package
+      # Every release names the upstream release it is based on, recorded in
+      # .agents/upstream.json. The line opens the release notes, and the app
+      # build stamps the same tag into Info.plist as UpstreamVersion.
+      - name: Read the upstream reference
+        id: upstream
         run: |
           set -euo pipefail
-          Package/build-unsigned-pkg.sh "${{ steps.version.outputs.version }}" "${{ steps.version.outputs.build }}" artifacts
-          cd artifacts && shasum -a 256 "Crypt-${{ steps.version.outputs.version }}.pkg" > "Crypt-${{ steps.version.outputs.version }}.pkg.sha256"
+          # read-upstream.sh refuses any field outside a strict pattern, so
+          # the line holds only letters, digits and . _ - / ( ) : and spaces.
+          line=$(Package/read-upstream.sh line)
+          echo "line=$line" >> "$GITHUB_OUTPUT"
+
+      # The complete Crypt package: the authorisation plugin, the Managed
+      # Encryption Escrow app, whose one executable is the window, the
+      # scheduled escrow run and the helper, both LaunchDaemons, the PATH entry
+      # and the scripts that register the login mechanisms and load the
+      # daemons. Its build number comes from the tag, so it always sorts above
+      # upstream's.
+      - name: Build the unsigned Crypt package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          BUILD: ${{ steps.version.outputs.build }}
+        run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          Package/build-unsigned-pkg.sh "$VERSION" "$BUILD" artifacts
+          cd artifacts && shasum -a 256 "Crypt-${VERSION}.pkg" > "Crypt-${VERSION}.pkg.sha256"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: checkin-arm64
+          name: crypt-pkg-arm64
           path: artifacts/
 
-      # The binary and the package published here are unsigned and
-      # unnotarised. Whoever deploys them signs every binary inside, innermost
+      # The package published here is unsigned and unnotarised. Whoever
+      # deploys it signs every binary inside, innermost
       # first, then the package; the window's helper refuses every client
       # until the app and helper carry the same Developer ID.
       - name: Attach to the release
         if: startsWith(github.ref, 'refs/tags/v') || startsWith(github.ref, 'refs/tags/pilot-v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TITLE: Crypt ${{ steps.version.outputs.version }}
+          UPSTREAM_LINE: ${{ steps.upstream.outputs.line }}
         run: |
           set -euo pipefail
           if [[ "$GITHUB_REF_NAME" == pilot-v* ]]; then
-            gh release create "$GITHUB_REF_NAME" artifacts/checkin artifacts/checkin.sha256 artifacts/Crypt-*.pkg artifacts/Crypt-*.pkg.sha256 \
-              --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --latest=false --title "$GITHUB_REF_NAME" --notes ""
+            gh release create "$GITHUB_REF_NAME" artifacts/Crypt-*.pkg artifacts/Crypt-*.pkg.sha256 \
+              --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --latest=false --title "$RELEASE_TITLE" --notes "$UPSTREAM_LINE"
             exit 0
           fi
-          gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1 \
-            || gh release create "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --title "${GITHUB_REF_NAME}" --notes ""
-          gh release upload "${GITHUB_REF_NAME}" artifacts/checkin artifacts/checkin.sha256 artifacts/Crypt-*.pkg artifacts/Crypt-*.pkg.sha256 --clobber
+          # A release written by hand before the tag was pushed keeps its
+          # notes; the upstream line is put above them once.
+          if body=$(gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --json body --jq .body 2>/dev/null); then
+            if [[ "$body" != "$UPSTREAM_LINE"* ]]; then
+              gh release edit "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --notes "${UPSTREAM_LINE}"$'\n\n'"${body}"
+            fi
+          else
+            gh release create "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --title "$RELEASE_TITLE" --notes "$UPSTREAM_LINE"
+          fi
+          gh release upload "${GITHUB_REF_NAME}" artifacts/Crypt-*.pkg artifacts/Crypt-*.pkg.sha256 --clobber

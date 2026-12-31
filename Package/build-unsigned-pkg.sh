@@ -1,10 +1,10 @@
 #!/bin/bash
-# Builds an unsigned, unnotarised Crypt-<version>.pkg that installs everything
-# the signed `make dist` package installs: the authorisation plugin, the
-# checkin binary, its LaunchDaemon, the log rotation rule, the Managed
-# Encryption Escrow window with its privileged helper and LaunchDaemon, and
-# the install scripts. A release publishes this package; whoever deploys it signs every
-# binary inside, innermost first, and then the package itself.
+# Builds an unsigned, unnotarised Crypt-<version>.pkg, the package a release
+# publishes: the authorisation plugin, the
+# Managed Encryption Escrow app, whose one executable is the window, the
+# scheduled escrow run and the privileged helper, both LaunchDaemons, the log
+# rotation rule, the PATH entry and the install scripts. Whoever deploys it
+# signs every binary inside, innermost first, and then the package itself.
 #
 # Usage: Package/build-unsigned-pkg.sh <version> <build-number> [output-dir]
 #   version       the package version, e.g. 2026.10.06.1800
@@ -53,33 +53,42 @@ PLUGIN_EXECUTABLE="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$PL
 /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$PLUGIN_SRC/Contents/Info.plist"
 codesign --force --sign - "$PLUGIN_SRC"
 
-echo "Building checkin"
+echo "Building Managed Encryption Escrow"
+# The app's executable carries the escrow engine, so stamp the version it
+# reports before the app is built.
 SHORT_VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Crypt/Info.plist)
 /usr/bin/sed -i '' "s/^let cryptVersion = .*/let cryptVersion = \"${SHORT_VERSION}\"/" Sources/checkin/Version.swift
-MACOSX_DEPLOYMENT_TARGET=13.0 swift build -c release --arch arm64 --product checkin
-# The output folder differs between toolchains, so ask for it.
-CHECKIN_BIN="$(MACOSX_DEPLOYMENT_TARGET=13.0 swift build -c release --arch arm64 --product checkin --show-bin-path)/checkin"
-archs="$(lipo -archs "$CHECKIN_BIN")"
-[[ "$archs" == arm64 ]] || { echo "checkin is not arm64-only: $archs" >&2; exit 1; }
-git checkout -- Sources/checkin/Version.swift 2>/dev/null || true
-
-echo "Building Managed Encryption Escrow"
 ESCROW_APP_PATH="Applications/Utilities/Managed Encryption Escrow.app"
-make -C ManagedEncryptionEscrow app VERSION="$VERSION"
+make -C ManagedEncryptionEscrow app VERSION="$VERSION" || {
+    git checkout -- Sources/checkin/Version.swift 2>/dev/null || true
+    exit 1
+}
+git checkout -- Sources/checkin/Version.swift 2>/dev/null || true
 ESCROW_APP="ManagedEncryptionEscrow/build/pkg-root/$ESCROW_APP_PATH"
+# Every build names the upstream release it is based on.
+UPSTREAM_TAG="$(Package/read-upstream.sh tag)"
+[[ "$(/usr/bin/plutil -extract UpstreamVersion raw -o - -- "$ESCROW_APP/Contents/Info.plist")" == "$UPSTREAM_TAG" ]] || {
+    echo "The app's Info.plist does not carry UpstreamVersion $UPSTREAM_TAG" >&2
+    exit 1
+}
 bin="$ESCROW_APP/Contents/MacOS/managedencryptionescrow"
 archs="$(lipo -archs "$bin")"
 [[ "$archs" == arm64 ]] || { echo "$bin is not arm64-only: $archs" >&2; exit 1; }
 
 echo "Staging the payload"
-install -d -m 755 "$ROOT/Library/Security/SecurityAgentPlugins" "$ROOT/Library/Crypt" \
-    "$ROOT/Library/LaunchDaemons" "$ROOT/private/etc/newsyslog.d" "$ROOT/Applications/Utilities"
+install -d -m 755 "$ROOT/Library/Security/SecurityAgentPlugins" "$ROOT/Library/LaunchDaemons" \
+    "$ROOT/private/etc/newsyslog.d" "$ROOT/private/etc/paths.d" "$ROOT/Applications/Utilities"
 ditto "$PLUGIN_SRC" "$ROOT/Library/Security/SecurityAgentPlugins/$PLUGIN_NAME"
-install -m 755 "$CHECKIN_BIN" "$ROOT/Library/Crypt/checkin"
 install -m 644 Package/com.grahamgilbert.crypt.plist "$ROOT/Library/LaunchDaemons/com.grahamgilbert.crypt.plist"
 ditto "$ESCROW_APP" "$ROOT/$ESCROW_APP_PATH"
 install -m 644 Package/com.grahamgilbert.crypt.helper.plist "$ROOT/Library/LaunchDaemons/com.grahamgilbert.crypt.helper.plist"
 install -m 644 Package/newsyslog.d/crypt.conf "$ROOT/private/etc/newsyslog.d/crypt.conf"
+# Puts the app's executable on PATH by its real location: no link, no wrapper.
+install -m 644 Package/paths.d/crypt "$ROOT/private/etc/paths.d/crypt"
+[[ "$(cat "$ROOT/private/etc/paths.d/crypt")" == "/$ESCROW_APP_PATH/Contents/MacOS" ]] || {
+    echo "Package/paths.d/crypt does not name the app's executable folder" >&2
+    exit 1
+}
 install -m 755 Package/preinstall Package/postinstall "$SCRIPTS/"
 /usr/bin/xattr -cr "$ROOT"
 
@@ -115,11 +124,26 @@ app_executables="$(grep '/Managed Encryption Escrow.app/Contents/MacOS/' <<<"$pa
     echo "Expected one managedencryptionescrow executable in the app bundle" >&2
     exit 1
 }
-grep -qxF "./Library/LaunchDaemons/com.grahamgilbert.crypt.helper.plist" <<<"$payload" || {
-    echo "payload is missing the escrow helper service definition" >&2
+# One app, one executable: nothing under /Library/Crypt, and no link anywhere.
+if grep -q '^\./Library/Crypt' <<<"$payload"; then
+    echo "payload must not install anything under /Library/Crypt" >&2
+    exit 1
+fi
+links="$(find "$ROOT" -type l)"
+[[ -z "$links" ]] || { echo "payload must not contain a symbolic link: $links" >&2; exit 1; }
+grep -qxF "./private/etc/paths.d/crypt" <<<"$payload" || {
+    echo "payload is missing the PATH entry /etc/paths.d/crypt" >&2
     exit 1
 }
 for label in com.grahamgilbert.crypt com.grahamgilbert.crypt.helper; do
+    grep -qxF "./Library/LaunchDaemons/$label.plist" <<<"$payload" || {
+        echo "payload is missing the service definition for $label" >&2
+        exit 1
+    }
+    [[ "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "$ROOT/Library/LaunchDaemons/$label.plist")" == "/$ESCROW_APP_PATH/Contents/MacOS/managedencryptionescrow" ]] || {
+        echo "$label does not run the app's executable" >&2
+        exit 1
+    }
     grep -qxF "./$ESCROW_APP_PATH/Contents/Library/LaunchDaemons/$label.plist" <<<"$payload" || {
         echo "payload is missing the bundled service definition for $label" >&2
         exit 1

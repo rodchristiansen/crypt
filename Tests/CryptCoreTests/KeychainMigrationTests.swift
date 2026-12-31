@@ -75,29 +75,71 @@ final class KeychainMigrationTests: XCTestCase {
     XCTAssertEqual(recoveryKeyReaders(configured: customReaders), customReaders)
   }
 
-  func testAddsOnlyTheManagedBundleFromTheLegacySigningTeam() throws {
-    guard #available(macOS 14, *) else { throw XCTSkip("The Managed app requires macOS 14.") }
-    let configured = [legacyCheckinPath, "/Applications/Custom Escrow.app"]
-    let result = recoveryKeyReaders(configured: configured) { path, identifier in
+  /// Teams by path, as the signature lookup would report them.
+  private func readers(
+    _ configured: [String], app: String?, checkin: String?, running: String?, checkinPresent: Bool
+  ) -> [String] {
+    recoveryKeyReaders(configured: configured, signingTeam: { path, identifier in
       switch path {
       case legacyCheckinPath:
         XCTAssertNil(identifier)
+        XCTAssertTrue(checkinPresent, "A checkin that is gone has no signature to read")
+        return checkin
       case managedEscrowAppPath:
         XCTAssertEqual(identifier, managedEscrowBundleID)
+        return app
       default:
         XCTFail("Unexpected signing lookup")
         return nil
       }
-      return "TEAM"
-    }
-    XCTAssertEqual(result, configured + [managedEscrowAppPath])
+    }, runningCodeTeam: { running }, fileExists: { $0 == legacyCheckinPath && checkinPresent })
   }
 
-  func testKeepsExistingReadersWhenSignersDiffer() {
+  func testAddsTheManagedBundleSignedByTheTeamGrantingAccess() throws {
+    guard #available(macOS 14, *) else { throw XCTSkip("The Managed app requires macOS 14.") }
+    let configured = [legacyCheckinPath, "/Applications/Custom Escrow.app"]
+    XCTAssertEqual(
+      readers(configured, app: "TEAM", checkin: nil, running: "TEAM", checkinPresent: false),
+      configured + [managedEscrowAppPath])
+  }
+
+  func testAddsTheManagedBundleWhenCheckinSharesTheTeamToo() throws {
+    guard #available(macOS 14, *) else { throw XCTSkip("The Managed app requires macOS 14.") }
     let configured = [legacyCheckinPath]
-    XCTAssertEqual(recoveryKeyReaders(configured: configured) { path, _ in
-      path == legacyCheckinPath ? "LEGACY" : "OTHER"
-    }, configured)
+    XCTAssertEqual(
+      readers(configured, app: "TEAM", checkin: "TEAM", running: "TEAM", checkinPresent: true),
+      configured + [managedEscrowAppPath])
+  }
+
+  func testRefusesAManagedBundleFromAnotherValidTeam() {
+    let configured = [legacyCheckinPath]
+    XCTAssertEqual(readers(configured, app: "OTHER", checkin: nil, running: "TEAM", checkinPresent: false), configured)
+  }
+
+  func testRefusesWhenTheCodeGrantingAccessHasNoDeveloperIDTeam() {
+    let configured = [legacyCheckinPath]
+    XCTAssertEqual(readers(configured, app: "TEAM", checkin: nil, running: nil, checkinPresent: false), configured)
+    XCTAssertEqual(readers(configured, app: "TEAM", checkin: "TEAM", running: nil, checkinPresent: true), configured)
+  }
+
+  func testRefusesWhenARemainingCheckinIsFromAThirdTeam() {
+    let configured = [legacyCheckinPath]
+    XCTAssertEqual(readers(configured, app: "TEAM", checkin: "THIRD", running: "TEAM", checkinPresent: true), configured)
+  }
+
+  func testRefusesWhenARemainingCheckinIsNotSigned() {
+    let configured = [legacyCheckinPath]
+    XCTAssertEqual(readers(configured, app: "TEAM", checkin: nil, running: "TEAM", checkinPresent: true), configured)
+  }
+
+  func testRefusesAManagedBundleWithoutADeveloperIDSignature() {
+    let configured = [legacyCheckinPath]
+    XCTAssertEqual(readers(configured, app: nil, checkin: nil, running: "TEAM", checkinPresent: false), configured)
+  }
+
+  func testAnUnsignedTestProcessNeverAddsTheManagedBundle() {
+    // The real lookups: this test binary has no Developer ID team.
+    XCTAssertEqual(recoveryKeyReaders(configured: [legacyCheckinPath]), [legacyCheckinPath])
   }
 
   func testPreservesExplicitManagedReaderWithoutDuplicatingIt() {

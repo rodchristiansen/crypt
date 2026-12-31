@@ -1,13 +1,102 @@
 #!/bin/zsh --no-rcs
 set -e
 
-# launchd opens the daemon's StandardOutPath before checkin runs, so the
-# directory must exist before the daemon's first launch.
-/bin/mkdir -p "/Library/Managed Encryption/logs"
-
-/Library/Crypt/checkin auth-mechs install
-
 TARGET="${3%/}"
+
+# The package's one executable needs macOS 14. The distribution refuses an
+# older Mac before anything is installed; this covers the component package
+# installed on its own.
+if (( $(/usr/bin/sw_vers -productVersion | /usr/bin/cut -d. -f1) < 14 )); then
+    echo "ERROR: this package needs macOS 14 or later; the login mechanisms and the schedule were not changed"
+    exit 1
+fi
+
+# One app, one executable: everything the package runs is this binary inside
+# Managed Encryption Escrow.app, named by its real path. Nothing is installed,
+# copied or linked under /Library/Crypt.
+APP_INSTALL_PATH="/Applications/Utilities/Managed Encryption Escrow.app"
+APP_PATH="${TARGET}${APP_INSTALL_PATH}"
+APP_EXECUTABLE="${APP_PATH}/Contents/MacOS/managedencryptionescrow"
+LEGACY_CHECKIN="${TARGET}/Library/Crypt/checkin"
+PATHS_FILE="${TARGET}/private/etc/paths.d/crypt"
+
+if [[ ! -x "${APP_EXECUTABLE}" ]]; then
+    echo "ERROR: ${APP_EXECUTABLE} is missing; nothing can register the login mechanisms or escrow"
+    exit 1
+fi
+
+# Before the app's executable is run as root for anything, prove who signed
+# it. The escrow engine lets the app read a new recovery key only when it has
+# a Developer ID signature from the same team as the authorization plugin,
+# which is the code that stores the key, with the signing identifier earlier
+# builds' checkin binary used (existing Keychain items name it) and the app's
+# bundle identifier. The app's folder can be changed by an administrator, so
+# any Developer ID is not enough: the team is taken from the plugin installed
+# beside it, in a folder only root can change. The signing pipeline checks
+# this too.
+PLUGIN_PATH="${TARGET}/Library/Security/SecurityAgentPlugins/Crypt.bundle"
+DEVELOPER_ID='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists'
+
+app_signed_by_plugin_team() {
+    local team
+    if ! /usr/bin/codesign --verify --strict --deep --all-architectures -R "=${DEVELOPER_ID}" "${PLUGIN_PATH}"; then
+        echo "The authorization plugin is not signed with a Developer ID"
+        return 1
+    fi
+    team=$(/usr/bin/codesign -dv "${PLUGIN_PATH}" 2>&1 | /usr/bin/sed -n 's/^TeamIdentifier=//p')
+    if [[ ! "${team}" =~ '^[A-Z0-9]{1,32}$' ]]; then
+        echo "The authorization plugin's signing team could not be read"
+        return 1
+    fi
+    # Pin both to that team: the plugin again, so the team just read is one
+    # its signature proves, and then the app.
+    if ! /usr/bin/codesign --verify --strict --deep --all-architectures \
+            -R "=${DEVELOPER_ID} and certificate leaf[subject.OU] = \"${team}\"" "${PLUGIN_PATH}"; then
+        echo "The authorization plugin's signing team could not be confirmed"
+        return 1
+    fi
+    if ! /usr/bin/codesign --verify --strict --deep --all-architectures \
+            -R "=identifier \"checkin\" and ${DEVELOPER_ID} and certificate leaf[subject.OU] = \"${team}\" and info[CFBundleIdentifier] = \"com.grahamgilbert.crypt.gui\"" "${APP_PATH}"; then
+        echo "Managed Encryption Escrow is not signed by the authorization plugin's team with the checkin signing identifier"
+        return 1
+    fi
+}
+
+if ! app_signed_by_plugin_team; then
+    echo "ERROR: Managed Encryption Escrow was not run; the login mechanisms and the schedule were not changed"
+    exit 1
+fi
+
+# launchd opens the daemon's StandardOutPath before the escrow run starts, so
+# the log folder must exist before the daemon's first launch. Root writes
+# there, so neither it nor its parent may be a link or anything but a folder.
+for dir in "${TARGET}/Library/Managed Encryption" "${TARGET}/Library/Managed Encryption/logs"; do
+    if [[ -L "${dir}" ]]; then
+        echo "ERROR: ${dir} is a symbolic link; the login mechanisms and the schedule were not changed"
+        exit 1
+    fi
+    if [[ -e "${dir}" && ! -d "${dir}" ]]; then
+        echo "ERROR: ${dir} is not a folder; the login mechanisms and the schedule were not changed"
+        exit 1
+    fi
+    [[ -d "${dir}" ]] || /bin/mkdir -m 755 "${dir}"
+    /usr/sbin/chown -h root:wheel "${dir}"
+    /bin/chmod -h 755 "${dir}"
+done
+
+"${APP_EXECUTABLE}" auth-mechs install
+
+# PATH entry: the app's own folder, so `managedencryptionescrow <subcommand>`
+# runs the real binary with no link or wrapper in between. The payload ships
+# this file; writing it again repairs one that was edited or removed.
+# Remove a link left under that name first, so the write lands on a file here.
+if /bin/mkdir -p "${PATHS_FILE:h}" && /bin/rm -f "${PATHS_FILE}" &&
+   print -r -- "${APP_INSTALL_PATH}/Contents/MacOS" > "${PATHS_FILE}"; then
+    /bin/chmod 644 "${PATHS_FILE}"
+    /usr/sbin/chown root:wheel "${PATHS_FILE}"
+else
+    echo "WARNING: could not write ${PATHS_FILE}; managedencryptionescrow is not on PATH"
+fi
 
 # Verify launchd's program and full command line. The label alone also
 # matches a stale job left by a failed bootout.
@@ -49,57 +138,27 @@ reload_daemon() {
     return 1
 }
 
-APP_PATH="${TARGET}/Applications/Utilities/Managed Encryption Escrow.app"
-APP_EXECUTABLE="${APP_PATH}/Contents/MacOS/managedencryptionescrow"
-LEGACY_CHECKIN="/Library/Crypt/checkin"
 CHECKIN_LABEL="com.grahamgilbert.crypt"
 CHECKIN_PLIST="${TARGET}/Library/LaunchDaemons/${CHECKIN_LABEL}.plist"
-BUNDLED_CHECKIN="${APP_PATH}/Contents/Library/LaunchDaemons/${CHECKIN_LABEL}.plist"
-os_major=$(/usr/bin/sw_vers -productVersion | /usr/bin/cut -d. -f1)
-
-managed_can_escrow() {
-    local requirement app_access legacy_access
-    if (( os_major < 14 )); then
-        echo "The bundled escrow command requires macOS 14 or later"
-        return 1
-    fi
-    if [[ ! -x "${APP_EXECUTABLE}" || ! -f "${BUNDLED_CHECKIN}" ]]; then
-        echo "The bundled escrow executable or LaunchDaemon is missing"
-        return 1
-    fi
-    if [[ "$(/usr/libexec/PlistBuddy -c 'Print :Label' "${BUNDLED_CHECKIN}")" != "${CHECKIN_LABEL}" ||
-          "$(/usr/libexec/PlistBuddy -c 'Print :BundleProgram' "${BUNDLED_CHECKIN}")" != Contents/MacOS/managedencryptionescrow ||
-          "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "${BUNDLED_CHECKIN}")" != managedencryptionescrow ||
-          "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:1' "${BUNDLED_CHECKIN}")" != --cli ]] ||
-       /usr/libexec/PlistBuddy -c 'Print :ProgramArguments:2' "${BUNDLED_CHECKIN}" >/dev/null 2>&1; then
-        echo "The bundled escrow LaunchDaemon does not specify the expected command"
+# The app is the only executable that can escrow, so there is nothing to fall
+# back to. Its signature was checked before anything ran; refuse to move the
+# schedule onto it unless the schedule names it and it can read the key item.
+app_can_escrow() {
+    local app_access
+    if [[ "$(/usr/libexec/PlistBuddy -c 'Print :Label' "${CHECKIN_PLIST}")" != "${CHECKIN_LABEL}" ||
+          "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:0' "${CHECKIN_PLIST}")" != "${APP_INSTALL_PATH}/Contents/MacOS/managedencryptionescrow" ||
+          "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:1' "${CHECKIN_PLIST}")" != --cli ]] ||
+       /usr/libexec/PlistBuddy -c 'Print :ProgramArguments:2' "${CHECKIN_PLIST}" >/dev/null 2>&1; then
+        echo "The escrow LaunchDaemon does not specify the expected command"
         return 1
     fi
 
-    # The signing pipeline also checks this. Recheck the exact identity on the
-    # device before asking the bundled executable to open the System Keychain.
-    requirement=$(/usr/bin/codesign -d -r- "${LEGACY_CHECKIN}" 2>&1 |
-        /usr/bin/sed -n 's/^designated => //p')
-    if [[ -z "${requirement}" ]] || ! /usr/bin/codesign --verify --strict -R "=${requirement}" "${APP_PATH}"; then
-        echo "The escrow app could not be verified against the checkin signing requirement"
-        return 1
-    fi
-
-    if ! app_access=$("${APP_EXECUTABLE}" --cli keychain-access); then
+    if ! app_access=$("${APP_EXECUTABLE}" keychain-access); then
         echo "The escrow app could not confirm access to the System Keychain item"
         return 1
     fi
     case "${app_access}" in
-        readable) return 0 ;;
-        empty)
-            # Confirm that absence is the same for the old identity. An ACL
-            # that hides an existing item must not silently switch the job.
-            if legacy_access=$("${LEGACY_CHECKIN}" keychain-access) && [[ "${legacy_access}" == empty ]]; then
-                return 0
-            fi
-            echo "The escrow app and checkin could not both confirm that the System Keychain item is absent"
-            return 1
-            ;;
+        readable|empty) return 0 ;;
         *)
             echo "The escrow app returned an unexpected System Keychain probe result"
             return 1
@@ -107,50 +166,54 @@ managed_can_escrow() {
     esac
 }
 
-load_checkin() {
-    if managed_can_escrow; then
-        local stage
-        stage=$(/usr/bin/mktemp -d "${CHECKIN_PLIST:h}/.crypt.XXXXXX") || return 1
-        if /bin/cp -p "${CHECKIN_PLIST}" "${stage}/legacy.plist" &&
-           /bin/cp "${BUNDLED_CHECKIN}" "${stage}/managed.plist" &&
-           /usr/libexec/PlistBuddy -c 'Delete :BundleProgram' "${stage}/managed.plist" &&
-           /usr/libexec/PlistBuddy -c "Set :ProgramArguments:0 ${APP_EXECUTABLE}" "${stage}/managed.plist" &&
-           /usr/bin/plutil -lint "${stage}/managed.plist" >/dev/null &&
-           /usr/sbin/chown root:wheel "${stage}/managed.plist" &&
-           /bin/chmod 644 "${stage}/managed.plist" &&
-           /bin/mv -f "${stage}/managed.plist" "${CHECKIN_PLIST}"; then
-            if reload_daemon "${CHECKIN_LABEL}" "${CHECKIN_PLIST}" "${APP_EXECUTABLE}" --cli; then
-                /bin/rm "${stage}/legacy.plist"
-                /bin/rmdir "${stage}"
-                echo "Scheduled escrow uses Managed Encryption Escrow"
-                return 0
-            fi
-            # Preserve a bootable schedule if the conversion fails after
-            # replacing the plist. Both executables are still installed.
-            /bin/mv -f "${stage}/legacy.plist" "${CHECKIN_PLIST}" || return 1
-        else
-            for file in "${stage}"/*.plist(N); do /bin/rm "$file"; done
-        fi
-        /bin/rmdir "${stage}"
+# Builds before this one installed /Library/Crypt/checkin. Remove that file
+# and nothing else: anything beside it in /Library/Crypt stays, and so does
+# the folder.
+remove_legacy_checkin() {
+    # Never reach through a link: if /Library/Crypt is one, the file named
+    # here lives somewhere else and is not this package's to remove. A
+    # checkin that is itself a link is removed as the link, never its target,
+    # and nothing here is ever executed.
+    if [[ -L "${LEGACY_CHECKIN:h}" ]]; then
+        echo "WARNING: ${LEGACY_CHECKIN:h} is a symbolic link; nothing in it was removed"
+        return 0
     fi
-
-    echo "Scheduled escrow uses the compatible checkin executable"
-    reload_daemon "${CHECKIN_LABEL}" "${CHECKIN_PLIST}" "${LEGACY_CHECKIN}" ""
+    [[ -e "${LEGACY_CHECKIN}" || -L "${LEGACY_CHECKIN}" ]] || return 0
+    if [[ -d "${LEGACY_CHECKIN}" && ! -L "${LEGACY_CHECKIN}" ]]; then
+        echo "WARNING: ${LEGACY_CHECKIN} is a folder; left in place"
+        return 0
+    fi
+    if /bin/rm -f "${LEGACY_CHECKIN}"; then
+        echo "Removed ${LEGACY_CHECKIN} left by an earlier build"
+    else
+        echo "WARNING: could not remove ${LEGACY_CHECKIN}"
+    fi
 }
+
+/bin/chmod 644 "${CHECKIN_PLIST}"
+/usr/sbin/chown root:wheel "${CHECKIN_PLIST}"
 
 # SecurityAgent loads the new login plug-in at the next login. Start the
 # scheduled job on the booted volume now so no restart is needed.
 if [[ -z "${TARGET}" ]]; then
-    /bin/chmod 644 "${CHECKIN_PLIST}"
-    /usr/sbin/chown root:wheel "${CHECKIN_PLIST}"
-    load_checkin || { echo "ERROR: no escrow LaunchDaemon could be registered"; exit 1; }
+    if ! app_can_escrow; then
+        echo "ERROR: Managed Encryption Escrow cannot take over scheduled escrow; the schedule was not changed"
+        exit 1
+    fi
+    reload_daemon "${CHECKIN_LABEL}" "${CHECKIN_PLIST}" "${APP_EXECUTABLE}" --cli || {
+        echo "ERROR: the escrow LaunchDaemon could not be registered"
+        exit 1
+    }
+    echo "Scheduled escrow uses Managed Encryption Escrow"
 fi
+
+# Nothing runs the old binary once the schedule is on the app.
+remove_legacy_checkin
 
 # Managed Encryption Escrow: the Prefs / Run / Logs window and its privileged
 # service ship in this package.
 HELPER_LABEL="com.grahamgilbert.crypt.helper"
 HELPER_PLIST="${TARGET}/Library/LaunchDaemons/${HELPER_LABEL}.plist"
-HELPER_MIN_MACOS=14
 
 # The window used to ship as its own package. Its files now belong to this
 # package, so drop the old receipt rather than leave two owners of one app.
@@ -161,7 +224,7 @@ if /usr/sbin/pkgutil --volume "${TARGET:-/}" --pkg-info com.grahamgilbert.crypt.
 fi
 
 if [[ ! -f "${HELPER_PLIST}" ]]; then
-    echo "ERROR: ${HELPER_PLIST} is missing; the escrow window cannot run checkin"
+    echo "ERROR: ${HELPER_PLIST} is missing; the escrow window cannot start a run"
     exit 1
 fi
 /bin/chmod 644 "${HELPER_PLIST}"
@@ -173,14 +236,6 @@ if [[ -n "${TARGET}" ]]; then
 fi
 
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister "${APP_PATH}" 2>/dev/null || true
-
-# The window and helper need macOS 14; checkin and the plugin do not. On an
-# older Mac leave the helper unloaded instead of refusing the whole install.
-if (( os_major < HELPER_MIN_MACOS )); then
-    echo "macOS ${os_major} is older than ${HELPER_MIN_MACOS}; the escrow helper is not loaded"
-    /bin/launchctl bootout "system/${HELPER_LABEL}" 2>/dev/null || true
-    exit 0
-fi
 
 # Restart the helper so it runs the binary just installed.
 reload_daemon "${HELPER_LABEL}" "${HELPER_PLIST}" "${APP_EXECUTABLE}" --helper || {
