@@ -81,10 +81,26 @@ STUB
 for tool in chown pkgutil lsregister sleep; do
     printf '#!/bin/bash\necho "%s $*" >> "$CALLS"\n[[ "%s" == pkgutil ]] && exit 1\nexit 0\n' "$tool" "$tool" > "$STUBS/$tool"
 done
+# codesign: the plugin reports STUB_PLUGIN_TEAM, and a verification that pins
+# a team passes only for the team that signed the code it names.
 cat > "$STUBS/codesign" <<'STUB'
 #!/bin/bash
 echo "codesign $*" >> "$CALLS"
-exit "${STUB_CODESIGN_STATUS:-0}"
+[[ "${STUB_CODESIGN_STATUS:-0}" == 0 ]] || exit "$STUB_CODESIGN_STATUS"
+plugin_team="${STUB_PLUGIN_TEAM-TEAMONE}"
+app_team="${STUB_APP_TEAM-TEAMONE}"
+target="${!#}"
+if [[ "$1" == -dv ]]; then
+    echo "Identifier=Crypt" >&2
+    echo "TeamIdentifier=$plugin_team" >&2
+    exit 0
+fi
+case "$target" in
+    *Crypt.bundle) team="$plugin_team" ;;
+    *) team="$app_team" ;;
+esac
+if [[ "$*" == *"subject.OU] = "* && "$*" != *"subject.OU] = \"$team\""* ]]; then exit 3; fi
+exit 0
 STUB
 cat > "$STUBS/sw_vers" <<'STUB'
 #!/bin/bash
@@ -145,6 +161,8 @@ run_case() {
     export CALLS="$WORK/$name/calls" STATE="$WORK/$name/state" STUB_ROOT="$root"
     mkdir -p "$root" "$STATE"; : > "$CALLS"
     new_root "$root"
+    # A case may rearrange the root before the scripts run.
+    [[ -z "${PREPARE:-}" ]] || "$PREPARE" "$root"
     stage_script "$root" preinstall
     stage_script "$root" postinstall
     local plugin_before status=0
@@ -154,7 +172,7 @@ run_case() {
     [[ "$(cd "$root/Library/Security" && find . -type f -exec shasum {} + | sort)" == "$plugin_before" ]] ||
         fail "$name: the authorization plugin bundle changed"
     [[ "$(cat "$root/Library/Crypt/keep-me.plist")" == state ]] || fail "$name: other content of /Library/Crypt was touched"
-    [[ -z "$(find "$root" -type l)" ]] || fail "$name: a link was created"
+    [[ -n "${PREPARE:-}" || -z "$(find "$root" -type l)" ]] || fail "$name: a link was created"
     if [[ "$expect" == ok ]]; then
         [[ $status == 0 ]] || { cat "$WORK/$name/out" >&2; fail "$name: the scripts failed with status $status"; }
     else
@@ -211,7 +229,34 @@ echo "ok: links under /Library/Crypt are not followed, and nothing there is exec
 run_case unsigned refuse STUB_CODESIGN_STATUS=1
 [[ -e "$ROOT/Library/Crypt/checkin" ]] || fail "unsigned: checkin was removed although the app cannot take over"
 [[ ! -e "$STATE/jobs/com.grahamgilbert.crypt" ]] || fail "unsigned: the schedule was changed"
-echo "ok: an app with the wrong signature is refused before the schedule or checkin is touched"
+if grep -q '^managedencryptionescrow' "$CALLS"; then fail "unsigned: the app's executable was run before its signature was proven"; fi
+echo "ok: an app with the wrong signature is never run, and the schedule and checkin are not touched"
+
+# 4a. An app with a valid signature from a different team than the plugin's,
+#     and a plugin whose team cannot be read: both refused the same way.
+for variant in "othersteam STUB_APP_TEAM=TEAMTWO" "noteam STUB_PLUGIN_TEAM=not\ set" "emptyteam STUB_PLUGIN_TEAM="; do
+    eval "set -- $variant"
+    run_case "$1" refuse "$2"
+    [[ -e "$ROOT/Library/Crypt/checkin" ]] || fail "$1: checkin was removed although the app's team is not the plugin's"
+    [[ ! -e "$STATE/jobs/com.grahamgilbert.crypt" ]] || fail "$1: the schedule was changed"
+    if grep -q '^managedencryptionescrow' "$CALLS"; then fail "$1: the app's executable was run before its signature was proven"; fi
+done
+echo "ok: an app signed by another team than the plugin's, or a plugin with no readable team, is refused"
+
+# 4b. The log folder root writes to: refused when it, or its parent, is a link
+#     or is not a folder, before the app is run and with nothing written
+#     through the link.
+logs_link() { mkdir -p "$1/Library/Managed Encryption" "$1/elsewhere"; ln -s "$1/elsewhere" "$1/Library/Managed Encryption/logs"; }
+parent_link() { mkdir -p "$1/elsewhere"; ln -s "$1/elsewhere" "$1/Library/Managed Encryption"; }
+logs_file() { mkdir -p "$1/Library/Managed Encryption"; : > "$1/Library/Managed Encryption/logs"; }
+for PREPARE in logs_link parent_link logs_file; do
+    run_case "$PREPARE" refuse
+    if grep -q '^managedencryptionescrow' "$CALLS"; then fail "$PREPARE: the app was run although the log folder was refused"; fi
+    [[ ! -d "$ROOT/elsewhere" || -z "$(ls -A "$ROOT/elsewhere")" ]] || fail "$PREPARE: something was written through the link"
+    [[ -e "$ROOT/Library/Crypt/checkin" ]] || fail "$PREPARE: checkin was removed"
+done
+unset PREPARE
+echo "ok: a log folder that is a link or not a folder, or sits under one, is refused before the app is run"
 
 # 5. An app that cannot read the System Keychain item: the same refusal.
 run_case keychain refuse STUB_KEYCHAIN=unavailable

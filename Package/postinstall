@@ -1,10 +1,6 @@
 #!/bin/zsh --no-rcs
 set -e
 
-# launchd opens the daemon's StandardOutPath before the escrow run starts, so
-# the directory must exist before the daemon's first launch.
-/bin/mkdir -p "/Library/Managed Encryption/logs"
-
 TARGET="${3%/}"
 
 # The package's one executable needs macOS 14. The distribution refuses an
@@ -28,6 +24,65 @@ if [[ ! -x "${APP_EXECUTABLE}" ]]; then
     echo "ERROR: ${APP_EXECUTABLE} is missing; nothing can register the login mechanisms or escrow"
     exit 1
 fi
+
+# Before the app's executable is run as root for anything, prove who signed
+# it. The escrow engine lets the app read a new recovery key only when it has
+# a Developer ID signature from the same team as the authorization plugin,
+# which is the code that stores the key, with the signing identifier earlier
+# builds' checkin binary used (existing Keychain items name it) and the app's
+# bundle identifier. The app's folder can be changed by an administrator, so
+# any Developer ID is not enough: the team is taken from the plugin installed
+# beside it, in a folder only root can change. The signing pipeline checks
+# this too.
+PLUGIN_PATH="${TARGET}/Library/Security/SecurityAgentPlugins/Crypt.bundle"
+DEVELOPER_ID='anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists'
+
+app_signed_by_plugin_team() {
+    local team
+    if ! /usr/bin/codesign --verify --strict --deep --all-architectures -R "=${DEVELOPER_ID}" "${PLUGIN_PATH}"; then
+        echo "The authorization plugin is not signed with a Developer ID"
+        return 1
+    fi
+    team=$(/usr/bin/codesign -dv "${PLUGIN_PATH}" 2>&1 | /usr/bin/sed -n 's/^TeamIdentifier=//p')
+    if [[ ! "${team}" =~ '^[A-Z0-9]{1,32}$' ]]; then
+        echo "The authorization plugin's signing team could not be read"
+        return 1
+    fi
+    # Pin both to that team: the plugin again, so the team just read is one
+    # its signature proves, and then the app.
+    if ! /usr/bin/codesign --verify --strict --deep --all-architectures \
+            -R "=${DEVELOPER_ID} and certificate leaf[subject.OU] = \"${team}\"" "${PLUGIN_PATH}"; then
+        echo "The authorization plugin's signing team could not be confirmed"
+        return 1
+    fi
+    if ! /usr/bin/codesign --verify --strict --deep --all-architectures \
+            -R "=identifier \"checkin\" and ${DEVELOPER_ID} and certificate leaf[subject.OU] = \"${team}\" and info[CFBundleIdentifier] = \"com.grahamgilbert.crypt.gui\"" "${APP_PATH}"; then
+        echo "Managed Encryption Escrow is not signed by the authorization plugin's team with the checkin signing identifier"
+        return 1
+    fi
+}
+
+if ! app_signed_by_plugin_team; then
+    echo "ERROR: Managed Encryption Escrow was not run; the login mechanisms and the schedule were not changed"
+    exit 1
+fi
+
+# launchd opens the daemon's StandardOutPath before the escrow run starts, so
+# the log folder must exist before the daemon's first launch. Root writes
+# there, so neither it nor its parent may be a link or anything but a folder.
+for dir in "${TARGET}/Library/Managed Encryption" "${TARGET}/Library/Managed Encryption/logs"; do
+    if [[ -L "${dir}" ]]; then
+        echo "ERROR: ${dir} is a symbolic link; the login mechanisms and the schedule were not changed"
+        exit 1
+    fi
+    if [[ -e "${dir}" && ! -d "${dir}" ]]; then
+        echo "ERROR: ${dir} is not a folder; the login mechanisms and the schedule were not changed"
+        exit 1
+    fi
+    [[ -d "${dir}" ]] || /bin/mkdir -m 755 "${dir}"
+    /usr/sbin/chown -h root:wheel "${dir}"
+    /bin/chmod -h 755 "${dir}"
+done
 
 "${APP_EXECUTABLE}" auth-mechs install
 
@@ -85,13 +140,9 @@ reload_daemon() {
 
 CHECKIN_LABEL="com.grahamgilbert.crypt"
 CHECKIN_PLIST="${TARGET}/Library/LaunchDaemons/${CHECKIN_LABEL}.plist"
-# The signature the escrow engine requires before it lets the app read a new
-# recovery key: a Developer ID, the signing identifier earlier builds' checkin
-# binary used (existing Keychain items name it) and the app's bundle identifier.
-APP_REQUIREMENT='=identifier "checkin" and anchor apple generic and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and info[CFBundleIdentifier] = "com.grahamgilbert.crypt.gui"'
-
 # The app is the only executable that can escrow, so there is nothing to fall
-# back to. Refuse to move the schedule onto it unless it can do the job.
+# back to. Its signature was checked before anything ran; refuse to move the
+# schedule onto it unless the schedule names it and it can read the key item.
 app_can_escrow() {
     local app_access
     if [[ "$(/usr/libexec/PlistBuddy -c 'Print :Label' "${CHECKIN_PLIST}")" != "${CHECKIN_LABEL}" ||
@@ -99,14 +150,6 @@ app_can_escrow() {
           "$(/usr/libexec/PlistBuddy -c 'Print :ProgramArguments:1' "${CHECKIN_PLIST}")" != --cli ]] ||
        /usr/libexec/PlistBuddy -c 'Print :ProgramArguments:2' "${CHECKIN_PLIST}" >/dev/null 2>&1; then
         echo "The escrow LaunchDaemon does not specify the expected command"
-        return 1
-    fi
-
-    # The signing pipeline also checks this. Recheck the identity on the device
-    # before asking the executable to open the System Keychain: an app signed
-    # any other way is not granted access to the recovery keys made from now on.
-    if ! /usr/bin/codesign --verify --strict -R "${APP_REQUIREMENT}" "${APP_PATH}"; then
-        echo "Managed Encryption Escrow is not signed with a Developer ID and the checkin signing identifier"
         return 1
     fi
 

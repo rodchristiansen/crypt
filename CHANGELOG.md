@@ -26,10 +26,15 @@ once rather than twice in two languages. The Go and Bazel trees are gone.
   is unchanged and still stages a `checkin` binary; build the package with
   `Package/build-unsigned-pkg.sh`.
 - The default `AppsAllowedToReadKey` policy grants the app access to a new
-  recovery key when the app carries a valid Developer ID signature, and no
-  longer needs a `checkin` binary on disk to compare it with. The postinstall
-  refuses to move the schedule onto an app that is not signed that way or that
-  cannot read the System Keychain item.
+  recovery key when the app carries a valid Developer ID signature from the
+  same team as the code storing the key (the authorization plugin, or the app
+  itself), and no longer needs a `checkin` binary on disk to compare it with.
+  While an old `checkin` is still present it must share that team too. Code
+  with no Developer ID team of its own never adds the app.
+- The postinstall proves the app is signed by the installed authorization
+  plugin's team before it runs the app for anything, and refuses to move the
+  schedule onto an app that cannot read the System Keychain item. It also
+  refuses a log folder that is a link or not a folder.
 - A release publishes the package only; the loose `checkin` binary is no
   longer attached.
 

@@ -205,7 +205,7 @@ $ sudo defaults write /Library/Preferences/com.grahamgilbert.crypt AppsAllowedTo
 
 An array of applications allowed to read the FileVault recovery key. Only works with `StoreRecoveryKeyInKeychain` (Available in Crypt version 6 and later)
 
-The default is the client. It is written as "/Library/Crypt/checkin", the path earlier builds installed, and while that entry is in the array Crypt also grants "/Applications/Utilities/Managed Encryption Escrow.app", the executable that escrows now, provided it carries a valid Developer ID signature. So an array that already lists "/Library/Crypt/checkin" keeps working unchanged. An array that names neither path leaves the client unable to read the key, and Crypt may not function correctly.
+The default is the client. It is written as "/Library/Crypt/checkin", the path earlier builds installed, and while that entry is in the array Crypt also grants "/Applications/Utilities/Managed Encryption Escrow.app", the executable that escrows now, provided it carries a valid Developer ID signature from the same team as the authorization plugin. So an array that already lists "/Library/Crypt/checkin" keeps working unchanged. An array that names neither path leaves the client unable to read the key, and Crypt may not function correctly.
 
 ```bash
 $ sudo defaults write /Library/Preferences/com.grahamgilbert.crypt AppsAllowedToReadKey -array "/Applications/Utilities/Managed Encryption Escrow.app" "/path/to/custom/app"
